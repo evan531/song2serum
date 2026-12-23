@@ -1,0 +1,491 @@
+"""Stage 2: Normalization enforcing the strict Dry One-Shot contract.
+
+Contract between Stage 2 and Stage 3:
+- Sample rate: 44,100 Hz
+- Duration: 2.0 seconds (88,200 samples)
+- Channels: Mono (1D `np.float32` array)
+- Amplitude: Peak-normalized (max abs <= 1.0, target peak ~0.99 if non-silent)
+- Pitch (V1 Bass): Cleanest sustained note sliced and pitch-normalized to C2 (MIDI 36)
+"""
+
+from __future__ import annotations
+
+import math
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from scipy.signal import resample_poly
+
+from src.config import AudioContract
+
+PitchBackend = Literal["auto", "basic-pitch", "crepe", "pyin", "autocorr"]
+
+
+def midi_to_hz(midi_note: float) -> float:
+    return 440.0 * (2.0 ** ((midi_note - 69.0) / 12.0))
+
+
+def hz_to_midi(freq_hz: float) -> float:
+    if freq_hz <= 0.0:
+        raise ValueError("Frequency must be positive.")
+    return 69.0 + 12.0 * math.log2(freq_hz / 440.0)
+
+
+@dataclass
+class DryOneShot:
+    """Strict Stage 2 -> Stage 3 audio payload."""
+
+    audio: np.ndarray  # 1D float32, shape (88200,)
+    sample_rate: int
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def validate_dry_one_shot(
+    audio: np.ndarray,
+    contract: AudioContract | None = None,
+    sample_rate: int | None = None,
+) -> np.ndarray:
+    """Validate and assert that `audio` satisfies the Dry One-Shot contract."""
+    spec = contract or AudioContract()
+    if sample_rate is not None and sample_rate != spec.sample_rate:
+        raise ValueError(
+            f"Sample rate mismatch: expected {spec.sample_rate} Hz, got {sample_rate} Hz."
+        )
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"Dry one-shot must be 1D mono, got shape {arr.shape}.")
+    if arr.shape[0] != spec.num_samples:
+        raise ValueError(
+            f"Dry one-shot length mismatch: expected {spec.num_samples} samples "
+            f"({spec.duration_sec}s @ {spec.sample_rate}Hz), got {arr.shape[0]}."
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Dry one-shot contains NaN or Inf values.")
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 1.0 + 1e-4:
+        raise ValueError(f"Dry one-shot is not peak-normalized: max abs = {peak:.4f}.")
+    return arr
+
+
+def to_mono_float32(audio: np.ndarray) -> np.ndarray:
+    """Convert mono or multichannel audio to 1D float32."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        return arr
+    if arr.ndim == 2:
+        # Handle either (channels, samples) or (samples, channels)
+        if arr.shape[0] <= 8 and arr.shape[0] < arr.shape[1]:
+            return np.mean(arr, axis=0, dtype=np.float32)
+        return np.mean(arr, axis=1, dtype=np.float32)
+    raise ValueError(f"Unsupported audio shape: {arr.shape}")
+
+
+def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    if orig_sr == target_sr:
+        return np.asarray(audio, dtype=np.float32)
+    g = math.gcd(int(orig_sr), int(target_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    return resample_poly(audio, up, down).astype(np.float32)
+
+
+def peak_normalize(audio: np.ndarray, target_peak: float = 0.99, eps: float = 1e-7) -> tuple[np.ndarray, float]:
+    """Peak-normalize mono audio to `target_peak`. Returns (normalized, original_peak)."""
+    arr = np.asarray(audio, dtype=np.float32)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak < eps:
+        return np.zeros_like(arr, dtype=np.float32), peak
+    return (arr * (target_peak / peak)).astype(np.float32), peak
+
+
+def pad_or_trim(audio: np.ndarray, num_samples: int) -> np.ndarray:
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.shape[0] == num_samples:
+        return arr
+    if arr.shape[0] > num_samples:
+        return arr[:num_samples].copy()
+    out = np.zeros(num_samples, dtype=np.float32)
+    out[: arr.shape[0]] = arr
+    return out
+
+
+def apply_edge_fades(
+    audio: np.ndarray,
+    sample_rate: int,
+    fade_in_ms: float = 5.0,
+    fade_out_ms: float = 15.0,
+) -> np.ndarray:
+    out = audio.copy()
+    n = out.shape[0]
+    fade_in = min(int(sample_rate * fade_in_ms / 1000.0), n // 4)
+    fade_out = min(int(sample_rate * fade_out_ms / 1000.0), n // 4)
+    if fade_in > 1:
+        out[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+    if fade_out > 1:
+        out[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+    return out
+
+
+def pitch_shift_audio(audio: np.ndarray, sample_rate: int, semitones: float) -> np.ndarray:
+    """Shift pitch by `semitones` while preserving duration."""
+    if abs(semitones) < 1e-3:
+        return audio.astype(np.float32, copy=True)
+
+    # Prefer librosa's phase-vocoder pitch shift when installed.
+    try:
+        import librosa
+
+        shifted = librosa.effects.pitch_shift(
+            y=audio.astype(np.float32),
+            sr=sample_rate,
+            n_steps=float(semitones),
+        )
+        return pad_or_trim(shifted.astype(np.float32), len(audio))
+    except ImportError:
+        pass
+
+    # Fallback: resampling pitch shift (changes speed slightly, then pads/trims to contract length).
+    ratio = 2.0 ** (semitones / 12.0)
+    resampled_len = max(1, int(round(len(audio) / ratio)))
+    x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, resampled_len, endpoint=False)
+    shifted = np.interp(x_new, x_old, audio).astype(np.float32)
+    return pad_or_trim(shifted, len(audio))
+
+
+@dataclass
+class _DetectedNote:
+    start_sec: float
+    end_sec: float
+    midi_pitch: float
+    confidence: float
+    backend: str
+
+
+class BassOneShotNormalizer:
+    """Stage 2 preprocessor for V1 monophonic bass stems.
+
+    Runs monophonic pitch detection (`basic-pitch` or `crepe`, with `librosa.pyin`
+    and pure-NumPy/SciPy autocorrelation fallbacks), slices the cleanest sustained
+    note, pitch-normalizes it to C2 (MIDI 36), and enforces the 2.0s / 44.1kHz /
+    mono / peak-normalized contract.
+    """
+
+    def __init__(
+        self,
+        contract: AudioContract | None = None,
+        pitch_backend: PitchBackend = "auto",
+        min_bass_hz: float = 27.5,  # A0
+        max_bass_hz: float = 261.63,  # C4
+        min_note_sec: float = 0.2,
+    ) -> None:
+        self.contract = contract or AudioContract()
+        self.pitch_backend = pitch_backend
+        self.min_bass_hz = min_bass_hz
+        self.max_bass_hz = max_bass_hz
+        self.min_note_sec = min_note_sec
+
+    def normalize(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> DryOneShot:
+        """Convert an arbitrary isolated bass stem into a strict DryOneShot."""
+        mono = to_mono_float32(audio)
+        sr = self.contract.sample_rate
+        mono = resample_audio(mono, sample_rate, sr)
+
+        if mono.size == 0 or float(np.max(np.abs(mono))) < 1e-6:
+            zeros = np.zeros(self.contract.num_samples, dtype=np.float32)
+            return DryOneShot(
+                audio=zeros,
+                sample_rate=sr,
+                metadata={
+                    **(extra_metadata or {}),
+                    "silent": True,
+                    "detected_midi": None,
+                    "detected_hz": None,
+                    "pitch_shift_semitones": 0.0,
+                    "target_midi": self.contract.target_midi_note,
+                    "pitch_backend": "none",
+                },
+            )
+
+        note = self._detect_best_note(mono, sr)
+        start_idx = max(0, int(round(note.start_sec * sr)))
+        end_idx = min(len(mono), int(round(note.end_sec * sr)))
+        if end_idx - start_idx < int(0.05 * sr):
+            start_idx = 0
+            end_idx = min(len(mono), self.contract.num_samples)
+
+        sliced = mono[start_idx:end_idx]
+        sliced = apply_edge_fades(sliced, sr)
+        sliced = pad_or_trim(sliced, self.contract.num_samples)
+
+        # Shift to target note (C2 = MIDI 36), clamped to +/- 18 semitones to avoid extreme artifacts
+        raw_shift = float(self.contract.target_midi_note) - float(note.midi_pitch)
+        clamped_shift = float(np.clip(raw_shift, -18.0, 18.0))
+        shifted = pitch_shift_audio(sliced, sr, clamped_shift)
+        shifted = pad_or_trim(shifted, self.contract.num_samples)
+
+        normalized, orig_peak = peak_normalize(shifted, target_peak=0.99)
+        validated = validate_dry_one_shot(normalized, self.contract, sr)
+
+        metadata: dict[str, Any] = {
+            **(extra_metadata or {}),
+            "silent": False,
+            "detected_midi": round(float(note.midi_pitch), 3),
+            "detected_hz": round(midi_to_hz(float(note.midi_pitch)), 3),
+            "target_midi": self.contract.target_midi_note,
+            "target_note_name": self.contract.target_note_name,
+            "pitch_shift_semitones": round(clamped_shift, 3),
+            "slice_start_sec": round(start_idx / sr, 4),
+            "slice_end_sec": round(end_idx / sr, 4),
+            "pitch_confidence": round(float(note.confidence), 4),
+            "pitch_backend": note.backend,
+            "original_peak": round(orig_peak, 6),
+        }
+        return DryOneShot(audio=validated, sample_rate=sr, metadata=metadata)
+
+    def _detect_best_note(self, mono: np.ndarray, sr: int) -> _DetectedNote:
+        order: list[str]
+        if self.pitch_backend == "auto":
+            order = ["basic-pitch", "crepe", "pyin", "autocorr"]
+        else:
+            order = [self.pitch_backend]
+
+        last_err: Exception | None = None
+        for backend in order:
+            try:
+                if backend == "basic-pitch":
+                    return self._detect_with_basic_pitch(mono, sr)
+                if backend == "crepe":
+                    return self._detect_with_crepe(mono, sr)
+                if backend == "pyin":
+                    return self._detect_with_pyin(mono, sr)
+                if backend == "autocorr":
+                    return self._detect_with_autocorr(mono, sr)
+            except ImportError as exc:
+                last_err = exc
+                if self.pitch_backend != "auto":
+                    raise
+                continue
+            except Exception as exc:
+                last_err = exc
+                if self.pitch_backend != "auto":
+                    raise
+                continue
+
+        raise RuntimeError(f"All pitch detection backends failed: {last_err}")
+
+    def _detect_with_basic_pitch(self, mono: np.ndarray, sr: int) -> _DetectedNote:
+        from basic_pitch.inference import predict
+        import soundfile as sf
+
+        # Windows-safe temp directory: write, close, then pass path to basic_pitch
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_wav = Path(tmpdir) / "stem.wav"
+            sf.write(str(tmp_wav), mono, sr, subtype="PCM_16")
+            _model_out, _midi_data, note_events = predict(str(tmp_wav))
+
+        best: _DetectedNote | None = None
+        best_score = -1.0
+        for start_t, end_t, pitch_midi, amplitude, *_rest in note_events:
+            dur = float(end_t - start_t)
+            hz = midi_to_hz(float(pitch_midi))
+            if dur < self.min_note_sec or not (self.min_bass_hz <= hz <= self.max_bass_hz):
+                continue
+            score = min(dur, self.contract.duration_sec) * float(amplitude)
+            if score > best_score:
+                best_score = score
+                best = _DetectedNote(
+                    start_sec=float(start_t),
+                    end_sec=min(float(end_t), float(start_t) + self.contract.duration_sec),
+                    midi_pitch=float(pitch_midi),
+                    confidence=float(amplitude),
+                    backend="basic-pitch",
+                )
+
+        if best is None:
+            return self._detect_with_autocorr(mono, sr)
+        return best
+
+    def _detect_with_crepe(self, mono: np.ndarray, sr: int) -> _DetectedNote:
+        import torch
+        import torchcrepe
+
+        hop_length = int(sr * 0.01)  # 10ms frames
+        audio_t = torch.from_numpy(mono).unsqueeze(0)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        f0, periodicity = torchcrepe.predict(
+            audio_t,
+            sr,
+            hop_length=hop_length,
+            fmin=self.min_bass_hz,
+            fmax=self.max_bass_hz,
+            model="tiny",
+            batch_size=512,
+            device=device,
+            return_periodicity=True,
+        )
+        f0_np = f0.squeeze(0).cpu().numpy()
+        conf_np = periodicity.squeeze(0).cpu().numpy()
+        return self._select_sustained_segment(
+            mono, sr, f0_np, conf_np, hop_length, backend="crepe"
+        )
+
+    def _detect_with_pyin(self, mono: np.ndarray, sr: int) -> _DetectedNote:
+        import librosa
+
+        hop_length = 512
+        f0, voiced_flag, voiced_probs = librosa.pyin(
+            mono,
+            fmin=self.min_bass_hz,
+            fmax=self.max_bass_hz,
+            sr=sr,
+            hop_length=hop_length,
+        )
+        f0_clean = np.nan_to_num(f0, nan=0.0)
+        conf = np.where(voiced_flag, np.nan_to_num(voiced_probs, nan=0.0), 0.0)
+        return self._select_sustained_segment(
+            mono, sr, f0_clean, conf, hop_length, backend="pyin"
+        )
+
+    def _detect_with_autocorr(self, mono: np.ndarray, sr: int) -> _DetectedNote:
+        """Pure NumPy autocorrelation pitch tracker for monophonic bass."""
+        frame_len = 4096
+        hop_length = 1024
+        if len(mono) < frame_len:
+            mono_pad = pad_or_trim(mono, frame_len)
+        else:
+            mono_pad = mono
+
+        num_frames = max(1, 1 + (len(mono_pad) - frame_len) // hop_length)
+        min_lag = max(1, int(sr / self.max_bass_hz))
+        max_lag = min(frame_len // 2, int(sr / self.min_bass_hz))
+
+        f0 = np.zeros(num_frames, dtype=np.float32)
+        conf = np.zeros(num_frames, dtype=np.float32)
+        window = np.hanning(frame_len).astype(np.float32)
+
+        for i in range(num_frames):
+            start = i * hop_length
+            frame = mono_pad[start : start + frame_len]
+            if len(frame) < frame_len:
+                frame = pad_or_trim(frame, frame_len)
+            rms = float(np.sqrt(np.mean(frame * frame)))
+            if rms < 1e-4:
+                continue
+            w = frame * window
+            # FFT-based autocorrelation
+            n_fft = 1 << (2 * frame_len - 1).bit_length()
+            spec = np.fft.rfft(w, n=n_fft)
+            ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:frame_len]
+            if ac[0] <= 1e-9:
+                continue
+            ac_norm = ac / ac[0]
+            region = ac_norm[min_lag : max_lag + 1]
+            if region.size == 0:
+                continue
+            peak_offset = int(np.argmax(region))
+            peak_val = float(region[peak_offset])
+            lag = min_lag + peak_offset
+
+            # Parabolic interpolation around peak lag for sub-sample accuracy
+            if 0 < lag < len(ac_norm) - 1:
+                y0, y1, y2 = ac_norm[lag - 1], ac_norm[lag], ac_norm[lag + 1]
+                denom = y0 - 2.0 * y1 + y2
+                if abs(denom) > 1e-9:
+                    delta = 0.5 * (y0 - y2) / denom
+                    lag = float(lag) + float(np.clip(delta, -0.5, 0.5))
+
+            if peak_val > 0.25 and lag > 0:
+                f0[i] = float(sr) / float(lag)
+                conf[i] = max(0.0, min(1.0, peak_val))
+
+        return self._select_sustained_segment(
+            mono, sr, f0, conf, hop_length, backend="autocorr"
+        )
+
+    def _select_sustained_segment(
+        self,
+        mono: np.ndarray,
+        sr: int,
+        f0: np.ndarray,
+        conf: np.ndarray,
+        hop_length: int,
+        backend: str,
+    ) -> _DetectedNote:
+        """Select the cleanest sustained monophonic bass note segment."""
+        frame_dur = hop_length / float(sr)
+        valid = (f0 >= self.min_bass_hz) & (f0 <= self.max_bass_hz) & (conf >= 0.35)
+
+        if not np.any(valid):
+            # Fallback: return first 2 seconds with target pitch (0 semitone shift)
+            return _DetectedNote(
+                start_sec=0.0,
+                end_sec=min(len(mono) / float(sr), self.contract.duration_sec),
+                midi_pitch=float(self.contract.target_midi_note),
+                confidence=0.0,
+                backend=backend,
+            )
+
+        midi_track = np.zeros_like(f0, dtype=np.float32)
+        midi_track[valid] = 69.0 + 12.0 * np.log2(f0[valid] / 440.0)
+
+        # Group contiguous voiced frames whose pitch stays within +/- 0.75 semitones
+        segments: list[tuple[int, int]] = []
+        seg_start: int | None = None
+        seg_ref_midi: float = 0.0
+
+        for idx in range(len(f0)):
+            if valid[idx]:
+                if seg_start is None:
+                    seg_start = idx
+                    seg_ref_midi = float(midi_track[idx])
+                elif abs(float(midi_track[idx]) - seg_ref_midi) > 0.75:
+                    segments.append((seg_start, idx))
+                    seg_start = idx
+                    seg_ref_midi = float(midi_track[idx])
+            else:
+                if seg_start is not None:
+                    segments.append((seg_start, idx))
+                    seg_start = None
+        if seg_start is not None:
+            segments.append((seg_start, len(f0)))
+
+        best_seg = segments[0]
+        best_score = -1.0
+        for s, e in segments:
+            dur = (e - s) * frame_dur
+            start_sample = s * hop_length
+            end_sample = min(len(mono), e * hop_length)
+            rms = float(np.sqrt(np.mean(mono[start_sample:end_sample] ** 2) + 1e-12))
+            mean_conf = float(np.mean(conf[s:e]))
+            pitch_std = float(np.std(midi_track[s:e]))
+            # Favor sustained, loud, high-confidence, pitch-stable notes
+            score = min(dur, self.contract.duration_sec) * rms * mean_conf / (1.0 + pitch_std)
+            if score > best_score:
+                best_score = score
+                best_seg = (s, e)
+
+        s, e = best_seg
+        median_midi = float(np.median(midi_track[s:e]))
+        mean_conf = float(np.mean(conf[s:e]))
+        start_sec = max(0.0, s * frame_dur - 0.01)
+        end_sec = min(len(mono) / float(sr), start_sec + self.contract.duration_sec)
+        # Keep the slice tightly bounded to the detected note if shorter than 2s
+        detected_end_sec = min(len(mono) / float(sr), e * frame_dur + 0.05)
+        end_sec = min(end_sec, max(detected_end_sec, start_sec + self.min_note_sec))
+
+        return _DetectedNote(
+            start_sec=start_sec,
+            end_sec=end_sec,
+            midi_pitch=median_midi,
+            confidence=mean_conf,
+            backend=backend,
+        )
