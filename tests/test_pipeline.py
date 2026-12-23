@@ -1,0 +1,283 @@
+"""End-to-end verification tests for all 4 stages of Serum Inverse Synth."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+from scipy.io import wavfile
+
+from src.audio.normalize import (
+    BassOneShotNormalizer,
+    DryOneShot,
+    midi_to_hz,
+    validate_dry_one_shot,
+)
+from src.config import DEFAULT_CONFIG_PATH, AudioContract, SynthConfig
+from src.extractors.base import ExtractionResult, StemExtractor
+from src.model.dataset import ShardedSerumDataset, split_shards
+from src.model.encoder import AudioEncoder
+from src.model.heads import InverseSynthLoss, InverseSynthModel, SerumParamHead
+from src.model.train import train
+from src.pipeline import InverseSynthPipeline
+from src.synth.dataset_gen import (
+    TarShardWriter,
+    generate_sharded_dataset,
+    mutate_parameters,
+)
+from src.synth.host import apply_domain_randomization, discover_presets
+
+
+def _fake_encode_flac(audio: np.ndarray, sample_rate: int, subtype: str = "PCM_16") -> bytes:
+    """In-memory PCM WAV fallback for testing tar shards when soundfile is not installed."""
+    buf = io.BytesIO()
+    clipped = np.clip(audio, -1.0, 1.0)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    wavfile.write(buf, sample_rate, pcm)
+    return buf.getvalue()
+
+
+def _fake_decode_flac(data: bytes) -> tuple[np.ndarray, int]:
+    buf = io.BytesIO(data)
+    sr, pcm = wavfile.read(buf)
+    audio = pcm.astype(np.float32) / 32767.0
+    return audio, int(sr)
+
+
+def test_config_loads_without_hardcoded_counts() -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    assert cfg.instrument == "bass"
+    assert cfg.audio_contract.sample_rate == 44100
+    assert cfg.audio_contract.num_samples == 88200
+    assert cfg.num_continuous > 0
+    assert cfg.num_categorical > 0
+    assert cfg.num_continuous + cfg.num_categorical == len(cfg.parameters)
+
+    # Round-trip quantization for categorical parameters
+    for spec in cfg.categorical_params:
+        assert spec.num_classes is not None
+        for cls_idx in range(spec.num_classes):
+            norm = spec.class_to_normalized(cls_idx)
+            assert spec.normalized_to_class(norm) == cls_idx
+
+
+def test_stage2_normalizer_enforces_dry_oneshot_contract() -> None:
+    sr = 44100
+    t = np.linspace(0.0, 2.5, int(2.5 * sr), endpoint=False, dtype=np.float32)
+    # Synthesize a clean E2 (~82.41 Hz, MIDI 40) bass sine+harmonic note after 0.2s silence
+    f0 = midi_to_hz(40)
+    tone = 0.4 * np.sin(2.0 * np.pi * f0 * t) + 0.15 * np.sin(4.0 * np.pi * f0 * t)
+    tone[: int(0.2 * sr)] = 0.0
+    stereo = np.stack([tone, tone], axis=0)
+
+    normalizer = BassOneShotNormalizer(pitch_backend="autocorr")
+    one_shot = normalizer.normalize(stereo, sample_rate=sr)
+
+    assert isinstance(one_shot, DryOneShot)
+    assert one_shot.sample_rate == 44100
+    assert one_shot.audio.shape == (88200,)
+    assert one_shot.audio.dtype == np.float32
+    assert 0.95 <= float(np.max(np.abs(one_shot.audio))) <= 1.0
+    validate_dry_one_shot(one_shot.audio, AudioContract(), one_shot.sample_rate)
+
+    # Detected pitch should be close to MIDI 40 (E2), shifted ~-4 semitones to C2 (MIDI 36)
+    assert one_shot.metadata["detected_midi"] == pytest.approx(40.0, abs=0.5)
+    assert one_shot.metadata["pitch_shift_semitones"] == pytest.approx(-4.0, abs=0.5)
+
+
+def test_recursive_preset_discovery_and_keyword_filter(tmp_path: Path) -> None:
+    (tmp_path / "Bass" / "Sub").mkdir(parents=True)
+    (tmp_path / "Leads").mkdir(parents=True)
+    (tmp_path / "Bass" / "Sub" / "Deep_Reese.SerumPreset").write_bytes(b"preset1")
+    (tmp_path / "Bass" / "Acid_808.fxp").write_bytes(b"preset2")
+    (tmp_path / "Leads" / "SuperSaw_Lead.SerumPreset").write_bytes(b"preset3")
+    (tmp_path / "Leads" / "ignore.txt").write_text("not a preset", encoding="utf-8")
+
+    all_presets = discover_presets(tmp_path, keywords=None)
+    assert len(all_presets) == 3
+
+    bass_presets = discover_presets(tmp_path, keywords=["bass", "reese", "808"])
+    assert len(bass_presets) == 2
+    assert all("Lead" not in p.name for p in bass_presets)
+
+
+def test_domain_randomization_preserves_contract() -> None:
+    rng = np.random.default_rng(7)
+    sr = 44100
+    t = np.linspace(0.0, 2.0, 88200, endpoint=False, dtype=np.float32)
+    audio = (0.5 * np.sin(2.0 * np.pi * 65.41 * t)).astype(np.float32)
+    out, meta = apply_domain_randomization(audio, sr, rng)
+    assert meta["applied"] is True
+    validate_dry_one_shot(out, AudioContract(), sr)
+
+
+def test_sharded_dataset_model_training_and_pipeline_e2e(tmp_path: Path) -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    shards_dir = tmp_path / "shards"
+    ckpt_dir = tmp_path / "checkpoints"
+    rng = np.random.default_rng(123)
+
+    # Create 2 small tar shards (6 samples total) with mocked FLAC bytes if soundfile absent
+    with (
+        patch("src.synth.dataset_gen.encode_flac_bytes", side_effect=_fake_encode_flac),
+        patch("src.synth.dataset_gen.decode_flac_bytes", side_effect=_fake_decode_flac),
+    ):
+        base_params = {p.name: 0.5 for p in cfg.parameters}
+        with TarShardWriter(shards_dir, samples_per_shard=3) as writer:
+            for i in range(6):
+                vst_vals, cont, cat = mutate_parameters(base_params, cfg, rng)
+                audio = (0.5 * rng.standard_normal(cfg.audio_contract.num_samples)).astype(
+                    np.float32
+                )
+                writer.write_sample(
+                    sample_id=f"bass_{i:06d}",
+                    audio=audio,
+                    sample_rate=cfg.audio_contract.sample_rate,
+                    metadata={
+                        "sample_id": f"bass_{i:06d}",
+                        "instrument": "bass",
+                        "continuous": cont,
+                        "categorical": cat,
+                        "params": vst_vals,
+                    },
+                )
+
+        train_shards, val_shards = split_shards(shards_dir, val_fraction=0.5, seed=42)
+        assert len(train_shards) == 1
+        assert len(val_shards) == 1
+
+        ds = ShardedSerumDataset(train_shards, cfg)
+        sample = ds[0]
+        assert sample["audio"].shape == (cfg.audio_contract.num_samples,)
+        assert sample["continuous"].shape == (cfg.num_continuous,)
+        assert set(sample["categorical"].keys()) == {p.name for p in cfg.categorical_params}
+
+        # Verify model forward, freeze/unfreeze, loss, and short training run
+        encoder = AudioEncoder(sample_rate=cfg.audio_contract.sample_rate, latent_dim=64)
+        head = SerumParamHead(config=cfg, latent_dim=64, condition_dim=0, hidden_dim=64)
+        model = InverseSynthModel(encoder=encoder, head=head, config=cfg)
+        criterion = InverseSynthLoss(cfg)
+
+        encoder.freeze()
+        assert all(not p.requires_grad for p in encoder.parameters())
+        encoder.unfreeze()
+        assert all(p.requires_grad for p in encoder.parameters())
+
+        out = model(sample["audio"].unsqueeze(0))
+        loss, metrics = criterion(
+            out,
+            {
+                "continuous": sample["continuous"].unsqueeze(0),
+                "categorical": {k: v.unsqueeze(0) for k, v in sample["categorical"].items()},
+            },
+        )
+        assert torch.isfinite(loss)
+        assert "continuous_mse" in metrics and "categorical_ce" in metrics
+
+        # Train for 1 epoch and verify checkpoint creation
+        train(
+            shards_dir=shards_dir,
+            config_path=DEFAULT_CONFIG_PATH,
+            checkpoint_dir=ckpt_dir,
+            epochs=1,
+            batch_size=2,
+            lr=1e-3,
+            val_fraction=0.5,
+            num_workers=0,
+            latent_dim=64,
+            device="cpu",
+        )
+        best_ckpt = ckpt_dir / "best.pt"
+        assert best_ckpt.exists()
+
+        # Verify Stage 1 -> Stage 2 -> Stage 3 -> Stage 4 (JSON export) end-to-end pipeline
+        class DummyExtractor(StemExtractor):
+            def extract(self, audio_path: Path | str, target: str = "bass") -> ExtractionResult:
+                sr = 44100
+                t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+                sig = (0.5 * np.sin(2.0 * np.pi * midi_to_hz(36) * t)).astype(np.float32)
+                return ExtractionResult(
+                    audio=sig,
+                    sample_rate=sr,
+                    target=target,
+                    source_path=Path(audio_path),
+                    metadata={"extractor": "DummyExtractor"},
+                )
+
+        input_wav = tmp_path / "song.wav"
+        input_wav.write_bytes(_fake_encode_flac(np.zeros(44100, dtype=np.float32), 44100))
+        out_preset = tmp_path / "outputs" / "predicted.SerumPreset"
+
+        pipeline = InverseSynthPipeline(
+            checkpoint_path=best_ckpt,
+            extractor=DummyExtractor(),
+            normalizer=BassOneShotNormalizer(pitch_backend="autocorr"),
+            enable_synth_export=False,
+            device="cpu",
+        )
+        result = pipeline.run(
+            audio_path=input_wav,
+            output_preset_path=out_preset,
+            target="bass",
+            render_preview=False,
+        )
+        assert len(result.predicted_params) == len(cfg.parameters)
+        assert all(0.0 <= v <= 1.0 for v in result.predicted_params.values())
+        assert result.params_json_path.exists()
+        saved_json = json.loads(result.params_json_path.read_text(encoding="utf-8"))
+        assert saved_json["instrument"] == "bass"
+
+
+def test_colab_notebook_is_valid_nbformat() -> None:
+    nb_path = Path("notebooks/colab_train.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert len(nb["cells"]) >= 5
+    full_source = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert "/content/data/shards" in full_source
+    assert "src.model.train" in full_source
+
+
+def test_mutations_per_preset_reduces_preset_reloads(tmp_path: Path) -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+    (presets_dir / "Bass_A.SerumPreset").write_bytes(b"a")
+    (presets_dir / "Bass_B.SerumPreset").write_bytes(b"b")
+
+    class FakeHost:
+        def __init__(self) -> None:
+            self.load_calls = 0
+
+        def load_preset(self, path: Path) -> bool:
+            self.load_calls += 1
+            return True
+
+        def get_schema_params(self, config: SynthConfig) -> dict[str, float]:
+            return {p.name: 0.5 for p in config.parameters}
+
+        def set_schema_params(self, config: SynthConfig, vals: dict[str, float]) -> None:
+            pass
+
+        def render_note(self, contract: AudioContract, normalize: bool = False) -> np.ndarray:
+            return np.full(contract.num_samples, 0.2, dtype=np.float32)
+
+    host = FakeHost()
+    stats = generate_sharded_dataset(
+        host=host,  # type: ignore[arg-type]
+        config=cfg,
+        output_dir=tmp_path / "shards",
+        presets_dir=presets_dir,
+        num_samples=10,
+        samples_per_shard=10,
+        mutations_per_preset=5,
+        domain_rand_prob=0.0,
+    )
+    assert stats.total_samples == 10
+    assert host.load_calls == 2
+
