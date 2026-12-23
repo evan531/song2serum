@@ -1,0 +1,343 @@
+"""Colab-ready training script for the Stage 3 InverseSynthModel."""
+
+from __future__ import annotations
+
+import argparse
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, random_split
+
+from src.config import DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
+from src.model.dataset import ShardedSerumDataset, split_shards
+from src.model.encoder import AudioEncoder
+from src.model.heads import InverseSynthLoss, InverseSynthModel, SerumParamHead
+
+
+def set_seed(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    """Resolve `'auto'`, `'cuda'`, `'cpu'`, or explicit device string."""
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def _run_epoch(
+    model: InverseSynthModel,
+    loader: DataLoader[dict[str, Any]],
+    criterion: InverseSynthLoss,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    use_amp: bool = False,
+) -> dict[str, float]:
+    is_train = optimizer is not None
+    model.train(is_train)
+
+    total_samples = 0
+    sums = {
+        "loss": 0.0,
+        "continuous_mse": 0.0,
+        "categorical_ce": 0.0,
+        "categorical_acc": 0.0,
+    }
+
+    context = torch.enable_grad() if is_train else torch.no_grad()
+    with context:
+        for batch in loader:
+            audio = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
+            targets = {
+                "continuous": batch["continuous"].to(
+                    device, non_blocking=(device.type == "cuda")
+                ),
+                "categorical": {
+                    k: v.to(device, non_blocking=(device.type == "cuda"))
+                    for k, v in batch["categorical"].items()
+                },
+            }
+            batch_size = int(audio.shape[0])
+
+            if is_train:
+                assert optimizer is not None
+                optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                preds = model(audio)
+                loss, metrics = criterion(preds, targets)
+
+            if is_train:
+                assert optimizer is not None
+                if scaler is not None and use_amp:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                    optimizer.step()
+
+            for key in sums:
+                sums[key] += metrics[key] * batch_size
+            total_samples += batch_size
+
+    denom = max(total_samples, 1)
+    return {k: v / denom for k, v in sums.items()}
+
+
+def _save_checkpoint(
+    path: Path,
+    model: InverseSynthModel,
+    config: SynthConfig,
+    model_kwargs: dict[str, Any],
+    epoch: int,
+    val_loss: float,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "config_dict": config.to_dict(),
+        "model_kwargs": model_kwargs,
+        "epoch": int(epoch),
+        "val_loss": float(val_loss),
+    }
+    torch.save(payload, path)
+
+
+def train(
+    shards_dir: Path | str,
+    config_path: Path | str = DEFAULT_CONFIG_PATH,
+    checkpoint_dir: Path | str = Path("checkpoints"),
+    epochs: int = 50,
+    batch_size: int = 32,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-4,
+    val_fraction: float = 0.1,
+    num_workers: int = 2,
+    latent_dim: int = 256,
+    seed: int = 42,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Train `InverseSynthModel` on sharded FLAC + JSON datasets and save checkpoints."""
+    set_seed(seed)
+    dev = resolve_device(device)
+    use_amp = dev.type == "cuda"
+
+    config = SynthConfig.from_json(config_path)
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    train_shards, val_shards = split_shards(
+        shards_dir, val_fraction=val_fraction, seed=seed
+    )
+
+    train_dataset: Dataset[dict[str, Any]]
+    val_dataset: Dataset[dict[str, Any]] | None
+
+    if val_shards:
+        train_dataset = ShardedSerumDataset(train_shards, config=config)
+        val_dataset = ShardedSerumDataset(val_shards, config=config)
+    else:
+        full_dataset = ShardedSerumDataset(train_shards, config=config)
+        if val_fraction > 0.0 and len(full_dataset) >= 2:
+            val_len = max(1, int(round(len(full_dataset) * val_fraction)))
+            val_len = min(val_len, len(full_dataset) - 1)
+            train_len = len(full_dataset) - val_len
+            generator = torch.Generator().manual_seed(seed)
+            train_dataset, val_dataset = random_split(
+                full_dataset, [train_len, val_len], generator=generator
+            )
+        else:
+            train_dataset = full_dataset
+            val_dataset = None
+
+    pin_memory = dev.type == "cuda"
+    train_loader: DataLoader[dict[str, Any]] = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=False,
+    )
+    val_loader: DataLoader[dict[str, Any]] | None = (
+        DataLoader(
+            val_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=False,
+        )
+        if val_dataset is not None
+        else None
+    )
+
+    model_kwargs = {
+        "sample_rate": config.audio_contract.sample_rate,
+        "latent_dim": int(latent_dim),
+        "condition_dim": 0,
+        "hidden_dim": int(latent_dim),
+        "dropout": 0.1,
+    }
+    encoder = AudioEncoder(
+        sample_rate=model_kwargs["sample_rate"],
+        latent_dim=model_kwargs["latent_dim"],
+    )
+    head = SerumParamHead(
+        config=config,
+        latent_dim=model_kwargs["latent_dim"],
+        condition_dim=model_kwargs["condition_dim"],
+        hidden_dim=model_kwargs["hidden_dim"],
+        dropout=model_kwargs["dropout"],
+    )
+    model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
+    criterion = InverseSynthLoss(config=config)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=weight_decay
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1)
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
+
+    best_val_loss = float("inf")
+    best_path = ckpt_dir / "best.pt"
+    last_path = ckpt_dir / "last.pt"
+    history: list[dict[str, Any]] = []
+
+    print(
+        f"Training InverseSynthModel on {dev} | "
+        f"train_samples={len(train_dataset)} "
+        f"val_samples={len(val_dataset) if val_dataset is not None else 0} | "
+        f"continuous={config.num_continuous} categorical={config.num_categorical}"
+    )
+
+    for epoch in range(1, epochs + 1):
+        train_metrics = _run_epoch(
+            model=model,
+            loader=train_loader,
+            criterion=criterion,
+            device=dev,
+            optimizer=optimizer,
+            scaler=scaler,
+            use_amp=use_amp,
+        )
+        if val_loader is not None:
+            val_metrics = _run_epoch(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=dev,
+                optimizer=None,
+                scaler=None,
+                use_amp=use_amp,
+            )
+            monitor_loss = val_metrics["loss"]
+        else:
+            val_metrics = train_metrics
+            monitor_loss = train_metrics["loss"]
+
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        scheduler.step()
+
+        record = {
+            "epoch": epoch,
+            "lr": current_lr,
+            "train": train_metrics,
+            "val": val_metrics,
+        }
+        history.append(record)
+
+        print(
+            f"Epoch {epoch:03d}/{epochs:03d} | lr={current_lr:.2e} | "
+            f"train_loss={train_metrics['loss']:.4f} "
+            f"(mse={train_metrics['continuous_mse']:.4f}, ce={train_metrics['categorical_ce']:.4f}, "
+            f"acc={train_metrics['categorical_acc']:.3f}) | "
+            f"val_loss={val_metrics['loss']:.4f} "
+            f"(mse={val_metrics['continuous_mse']:.4f}, ce={val_metrics['categorical_ce']:.4f}, "
+            f"acc={val_metrics['categorical_acc']:.3f})"
+        )
+
+        _save_checkpoint(
+            path=last_path,
+            model=model,
+            config=config,
+            model_kwargs=model_kwargs,
+            epoch=epoch,
+            val_loss=monitor_loss,
+        )
+        if monitor_loss < best_val_loss:
+            best_val_loss = monitor_loss
+            _save_checkpoint(
+                path=best_path,
+                model=model,
+                config=config,
+                model_kwargs=model_kwargs,
+                epoch=epoch,
+                val_loss=monitor_loss,
+            )
+
+    return {
+        "best_val_loss": best_val_loss,
+        "best_checkpoint": best_path,
+        "last_checkpoint": last_path,
+        "history": history,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    env = EnvSettings.from_env()
+    parser = argparse.ArgumentParser(
+        description="Train the Stage 3 InverseSynthModel on sharded Serum 2 datasets."
+    )
+    parser.add_argument("--shards-dir", type=Path, default=env.dataset_output_dir)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--checkpoint-dir", type=Path, default=env.checkpoint_dir)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--latent-dim", type=int, default=256)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", type=str, default="auto")
+    args = parser.parse_args(argv)
+
+    result = train(
+        shards_dir=args.shards_dir,
+        config_path=args.config,
+        checkpoint_dir=args.checkpoint_dir,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        val_fraction=args.val_fraction,
+        num_workers=args.num_workers,
+        latent_dim=args.latent_dim,
+        seed=args.seed,
+        device=args.device,
+    )
+    print(
+        f"Training complete. Best val_loss={result['best_val_loss']:.4f} | "
+        f"best={result['best_checkpoint']} | last={result['last_checkpoint']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
