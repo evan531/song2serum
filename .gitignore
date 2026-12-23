@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Environment variables (contains local machine paths)
+.env
+
+# Datasets & Model Checkpoints (large local files)
+data/shards/
+data/*.json
+*.tar
+*.h5
+*.hdf5
+*.flac
+*.wav
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+outputs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db

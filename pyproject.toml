@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=65.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "serum-inverse-synth"
+version = "0.1.0"
+description = "Modular 4-stage audio-to-Serum-2 inverse synthesizer (V1: Bass, extensible to Leads/Chords)"
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "torch>=2.1.0",
+    "soundfile>=0.12.1",
+    "python-dotenv>=1.0.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+# Stage 1 & 2: Stem separation & pitch normalization
+audio = [
+    "demucs>=4.0.1",
+    "librosa>=0.10.1",
+    "torchaudio>=2.1.0",
+]
+# Optional high-accuracy pitch trackers (pick one or both)
+pitch = [
+    "basic-pitch>=0.3.0",
+    "torchcrepe>=0.0.22",
+]
+# Stage 4: Local Windows VST3 hosting & domain randomization
+synth = [
+    "pedalboard>=0.9.9",
+]
+dawdreamer = [
+    "dawdreamer>=0.8.0",
+]
+# Convenience bundle for full local Windows setup
+local = [
+    "serum-inverse-synth[audio,synth]",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+serum-inspect-vst = "src.synth.inspect_vst:main"
+serum-gen-dataset = "src.synth.dataset_gen:main"
+serum-train = "src.model.train:main"
+serum-infer = "src.pipeline:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

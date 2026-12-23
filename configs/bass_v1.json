@@ -1,0 +1,243 @@
+{
+  "schema_version": "1.0",
+  "instrument": "bass",
+  "description": "V1 Bass-focused Serum 2 parameter schema with exact VST3 parameter names and indices verified against Serum2.vst3.",
+  "audio_contract": {
+    "sample_rate": 44100,
+    "duration_sec": 2.0,
+    "channels": 1,
+    "target_midi_note": 36,
+    "target_note_name": "C2",
+    "note_duration_sec": 1.4,
+    "midi_velocity": 100
+  },
+  "preset_filter_keywords": [
+    "bass",
+    "sub",
+    "reese",
+    "growl",
+    "wub",
+    "808",
+    "donk",
+    "neuro",
+    "acid",
+    "pluck"
+  ],
+  "parameters": [
+    {
+      "name": "osc_a_level",
+      "vst_param_name": "a_level",
+      "vst_index": 21,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.15
+    },
+    {
+      "name": "osc_a_wt_pos",
+      "vst_param_name": "a_wt_pos",
+      "vst_index": 59,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.25
+    },
+    {
+      "name": "osc_a_unison",
+      "vst_param_name": "a_unison",
+      "vst_index": 44,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "osc_a_unison_detune",
+      "vst_param_name": "a_uni_detune",
+      "vst_index": 46,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "osc_a_unison_blend",
+      "vst_param_name": "a_uni_blend",
+      "vst_index": 47,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "osc_a_warp_val",
+      "vst_param_name": "a_warp",
+      "vst_index": 53,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.25
+    },
+    {
+      "name": "osc_a_warp_mode",
+      "vst_param_name": "a_warp_mode",
+      "vst_index": 55,
+      "type": "categorical",
+      "num_classes": 12,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.25
+    },
+    {
+      "name": "osc_b_enable",
+      "vst_param_name": "b_enable",
+      "vst_index": 75,
+      "type": "categorical",
+      "num_classes": 2,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.2
+    },
+    {
+      "name": "osc_b_level",
+      "vst_param_name": "b_level",
+      "vst_index": 76,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "osc_b_wt_pos",
+      "vst_param_name": "b_wt_pos",
+      "vst_index": 114,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.25
+    },
+    {
+      "name": "osc_b_unison_detune",
+      "vst_param_name": "b_uni_detune",
+      "vst_index": 101,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "sub_enable",
+      "vst_param_name": "sub_enable",
+      "vst_index": 193,
+      "type": "categorical",
+      "num_classes": 2,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.2
+    },
+    {
+      "name": "sub_level",
+      "vst_param_name": "sub_level",
+      "vst_index": 194,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "sub_octave",
+      "vst_param_name": "sub_octave_oct",
+      "vst_index": 196,
+      "type": "categorical",
+      "num_classes": 5,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.2
+    },
+    {
+      "name": "sub_shape",
+      "vst_param_name": "sub_shape",
+      "vst_index": 199,
+      "type": "categorical",
+      "num_classes": 6,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.25
+    },
+    {
+      "name": "filter_enable",
+      "vst_param_name": "filter_1_on",
+      "vst_index": 203,
+      "type": "categorical",
+      "num_classes": 2,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.15
+    },
+    {
+      "name": "filter_type",
+      "vst_param_name": "filter_1_type",
+      "vst_index": 204,
+      "type": "categorical",
+      "num_classes": 10,
+      "range": [0.0, 1.0],
+      "mutation_prob": 0.2
+    },
+    {
+      "name": "filter_cutoff",
+      "vst_param_name": "filter_1_freq_hz",
+      "vst_index": 205,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "filter_resonance",
+      "vst_param_name": "filter_1_res",
+      "vst_index": 206,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.15
+    },
+    {
+      "name": "filter_drive",
+      "vst_param_name": "filter_1_drive",
+      "vst_index": 207,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "filter_mix",
+      "vst_param_name": "filter_1_wet",
+      "vst_index": 209,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.15
+    },
+    {
+      "name": "env1_attack",
+      "vst_param_name": "env_1_attack",
+      "vst_index": 224,
+      "type": "continuous",
+      "range": [0.0, 0.5],
+      "mutation_sigma": 0.08
+    },
+    {
+      "name": "env1_decay",
+      "vst_param_name": "env_1_decay",
+      "vst_index": 226,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "env1_sustain",
+      "vst_param_name": "env_1_sustain",
+      "vst_index": 227,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    },
+    {
+      "name": "env1_release",
+      "vst_param_name": "env_1_release",
+      "vst_index": 228,
+      "type": "continuous",
+      "range": [0.0, 0.7],
+      "mutation_sigma": 0.12
+    },
+    {
+      "name": "lfo1_rate",
+      "vst_param_name": "lfo_1_rate",
+      "vst_index": 262,
+      "type": "continuous",
+      "range": [0.0, 1.0],
+      "mutation_sigma": 0.2
+    }
+  ]
+}
