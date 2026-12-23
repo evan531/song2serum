@@ -1,0 +1,492 @@
+"""End-to-end 4-stage inference pipeline for Serum Inverse Synth.
+
+Coordinates:
+- Stage 1: Stem extraction (`StemExtractor`, defaulting to `DemucsBassExtractor`)
+- Stage 2: Normalization (`BassOneShotNormalizer` -> 2.0s / 44.1kHz / mono / C2 Dry One-Shot)
+- Stage 3: Neural parameter prediction (`InverseSynthModel` loaded from `.pt` checkpoint)
+- Stage 4: Optional Serum 2 VST3 preset export + A/B preview rendering (`SerumHost`)
+
+CLI usage:
+    python -m src.pipeline --input song.wav --checkpoint checkpoints/best.pt --output outputs/pred.SerumPreset
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from src.audio.normalize import BassOneShotNormalizer, DryOneShot, PitchBackend
+from src.config import (
+    AudioContract,
+    DEFAULT_CONFIG_PATH,
+    EnvSettings,
+    ParamSpec,
+    SynthConfig,
+)
+from src.extractors.base import StemExtractor
+from src.extractors.demucs_bass import DemucsBassExtractor, load_audio_file
+from src.synth.host import SerumHost, SynthBackend
+
+
+def _write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> None:
+    """Write a mono float32 WAV file using soundfile (with SciPy fallback)."""
+    try:
+        import soundfile as sf
+
+        sf.write(str(path), audio, sample_rate, subtype="PCM_16")
+    except ImportError:
+        from scipy.io import wavfile
+
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+        wavfile.write(str(path), sample_rate, pcm)
+
+
+def _synth_config_from_dict(raw: dict[str, Any]) -> SynthConfig:
+    """Reconstruct a `SynthConfig` from a serialized checkpoint `config_dict`."""
+    if hasattr(SynthConfig, "from_dict"):
+        return SynthConfig.from_dict(raw)  # type: ignore[attr-defined]
+
+    contract_raw = raw.get("audio_contract", {})
+    contract = AudioContract(
+        sample_rate=int(contract_raw.get("sample_rate", 44100)),
+        duration_sec=float(contract_raw.get("duration_sec", 2.0)),
+        channels=int(contract_raw.get("channels", 1)),
+        target_midi_note=int(contract_raw.get("target_midi_note", 36)),
+        target_note_name=str(contract_raw.get("target_note_name", "C2")),
+        note_duration_sec=float(contract_raw.get("note_duration_sec", 1.4)),
+        midi_velocity=int(contract_raw.get("midi_velocity", 100)),
+    )
+
+    params: list[ParamSpec] = []
+    for entry in raw.get("parameters", []):
+        r = entry.get("range", [0.0, 1.0])
+        params.append(
+            ParamSpec(
+                name=str(entry["name"]),
+                vst_param_name=str(entry.get("vst_param_name", entry["name"])),
+                type=entry["type"],
+                vst_index=entry.get("vst_index"),
+                value_range=(float(r[0]), float(r[1])),
+                num_classes=entry.get("num_classes"),
+                mutation_sigma=float(entry.get("mutation_sigma", 0.2)),
+                mutation_prob=float(entry.get("mutation_prob", 0.25)),
+            )
+        )
+
+    if not params:
+        raise ValueError("Checkpoint config_dict must define at least one parameter.")
+
+    return SynthConfig(
+        schema_version=str(raw.get("schema_version", "1.0")),
+        instrument=str(raw.get("instrument", "bass")),
+        description=str(raw.get("description", "")),
+        audio_contract=contract,
+        parameters=tuple(params),
+        preset_filter_keywords=tuple(
+            str(k).lower() for k in raw.get("preset_filter_keywords", [])
+        ),
+    )
+
+
+def _import_model_classes() -> tuple[type[Any], type[Any], type[Any]]:
+    """Import Stage 3 model classes from `src.model`."""
+    try:
+        from src.model import AudioEncoder, InverseSynthModel, SerumParamHead
+
+        return AudioEncoder, SerumParamHead, InverseSynthModel
+    except ImportError:
+        from src.model.encoder import AudioEncoder
+        from src.model.head import SerumParamHead
+        from src.model.model import InverseSynthModel
+
+        return AudioEncoder, SerumParamHead, InverseSynthModel
+
+
+@dataclass
+class PipelineResult:
+    """Structured output returned by `InverseSynthPipeline.run()`."""
+
+    input_path: Path
+    target: str
+    predicted_params: dict[str, float]
+    preset_path: Path | None
+    params_json_path: Path
+    normalized_input_wav_path: Path | None
+    preview_wav_path: Path | None
+    one_shot: DryOneShot
+    extraction_metadata: dict[str, Any] = field(default_factory=dict)
+    normalization_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class InverseSynthPipeline:
+    """End-to-end 4-stage audio-to-Serum-2 inverse synthesis pipeline."""
+
+    def __init__(
+        self,
+        checkpoint_path: Path | str | None = None,
+        config_path: Path | str | None = None,
+        model: Any | None = None,
+        config: SynthConfig | None = None,
+        extractor: StemExtractor | None = None,
+        normalizer: BassOneShotNormalizer | None = None,
+        synth_host: SerumHost | None = None,
+        vst_path: Path | str | None = None,
+        synth_backend: SynthBackend = "pedalboard",
+        pitch_backend: PitchBackend = "auto",
+        device: str | None = None,
+        enable_synth_export: bool = True,
+    ) -> None:
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        self.vst_path = Path(vst_path) if vst_path is not None else None
+        self.synth_backend: SynthBackend = synth_backend
+        self.enable_synth_export = enable_synth_export
+
+        self.config: SynthConfig
+        self.model: Any
+
+        if model is not None:
+            self.model = model
+            if config is not None:
+                self.config = config
+            elif config_path is not None:
+                self.config = SynthConfig.from_json(config_path)
+            elif hasattr(model, "config") and isinstance(model.config, SynthConfig):
+                self.config = model.config
+            else:
+                self.config = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+        else:
+            if self.checkpoint_path is None:
+                raise ValueError(
+                    "Either `checkpoint_path` or a pre-built `model` must be provided."
+                )
+            self.model, self.config = self._load_checkpoint(
+                checkpoint_path=self.checkpoint_path,
+                explicit_config=config,
+                explicit_config_path=Path(config_path) if config_path is not None else None,
+            )
+
+        self._extractor: StemExtractor | None = extractor
+        self.normalizer: BassOneShotNormalizer = normalizer or BassOneShotNormalizer(
+            contract=self.config.audio_contract,
+            pitch_backend=pitch_backend,
+        )
+        self._synth_host: SerumHost | None = synth_host
+
+    def _load_checkpoint(
+        self,
+        checkpoint_path: Path,
+        explicit_config: SynthConfig | None = None,
+        explicit_config_path: Path | None = None,
+    ) -> tuple[Any, SynthConfig]:
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Model checkpoint not found: {checkpoint_path}")
+
+        ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
+        if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
+            raise ValueError(
+                f"Invalid checkpoint format in '{checkpoint_path}': expected a dict containing 'model_state_dict'."
+            )
+
+        if explicit_config is not None:
+            cfg = explicit_config
+        elif explicit_config_path is not None:
+            cfg = SynthConfig.from_json(explicit_config_path)
+        elif "config_dict" in ckpt and isinstance(ckpt["config_dict"], dict):
+            cfg = _synth_config_from_dict(ckpt["config_dict"])
+        else:
+            cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+
+        model_kwargs = dict(ckpt.get("model_kwargs") or {})
+        latent_dim = int(model_kwargs.get("latent_dim", 256))
+        hidden_dim = int(model_kwargs.get("hidden_dim", latent_dim))
+        condition_dim = int(model_kwargs.get("condition_dim", 0))
+        dropout = float(model_kwargs.get("dropout", 0.1))
+
+        AudioEncoder, SerumParamHead, InverseSynthModel = _import_model_classes()
+        encoder = AudioEncoder(
+            sample_rate=cfg.audio_contract.sample_rate,
+            latent_dim=latent_dim,
+        )
+        head = SerumParamHead(
+            config=cfg,
+            latent_dim=latent_dim,
+            condition_dim=condition_dim,
+            hidden_dim=hidden_dim,
+            dropout=dropout,
+        )
+        model = InverseSynthModel(encoder=encoder, head=head, config=cfg)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.to(self.device)
+        model.eval()
+        return model, cfg
+
+    def _get_extractor(self, target: str) -> StemExtractor:
+        if self._extractor is not None:
+            return self._extractor
+
+        if target == "bass":
+            self._extractor = DemucsBassExtractor(device=self.device)
+            return self._extractor
+
+        raise ValueError(
+            f"No default StemExtractor registered for target='{target}'. "
+            "Pass a custom `extractor` (e.g., V2 AudioSepExtractor) to InverseSynthPipeline."
+        )
+
+    def _get_synth_host(self) -> SerumHost:
+        if self._synth_host is not None:
+            return self._synth_host
+
+        env = EnvSettings.from_env()
+        resolved_vst = self.vst_path or env.serum_vst_path
+        self._synth_host = SerumHost(
+            vst_path=resolved_vst,
+            sample_rate=self.config.audio_contract.sample_rate,
+            backend=self.synth_backend,
+            plugin_name=env.serum_plugin_name,
+        )
+        return self._synth_host
+
+    def run(
+        self,
+        audio_path: Path | str,
+        output_preset_path: Path | str,
+        target: str = "bass",
+        skip_separation: bool = False,
+        render_preview: bool = True,
+    ) -> PipelineResult:
+        """Run all 4 stages from an input audio file to a predicted Serum 2 preset.
+
+        Args:
+            audio_path: Input song/mix or pre-isolated stem audio file.
+            output_preset_path: Destination path for the exported `.SerumPreset`
+                (a `.params.json` sidecar is always written alongside it).
+            target: Target instrument stem (default: `"bass"`).
+            skip_separation: If True, bypass Stage 1 stem extraction and treat
+                `audio_path` as an already-isolated stem/one-shot.
+            render_preview: If True, save the normalized input one-shot WAV and
+                (when SerumHost export is enabled) render a 2.0s C2 preview WAV
+                for direct A/B comparison.
+        """
+        in_path = Path(audio_path)
+        out_path = Path(output_preset_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Stage 1: Stem Extraction
+        if skip_separation:
+            stem_audio, stem_sr = load_audio_file(in_path)
+            extraction_metadata: dict[str, Any] = {
+                "skipped": True,
+                "source_path": str(in_path),
+                "target": target,
+            }
+        else:
+            extractor = self._get_extractor(target)
+            extraction = extractor.extract(in_path, target=target)
+            stem_audio = extraction.audio
+            stem_sr = extraction.sample_rate
+            extraction_metadata = dict(extraction.metadata)
+
+        # Stage 2: Normalization -> strict 2.0s / 44.1kHz / mono / C2 Dry One-Shot
+        one_shot = self.normalizer.normalize(
+            audio=stem_audio,
+            sample_rate=stem_sr,
+            extra_metadata={"source_path": str(in_path), "target": target},
+        )
+
+        # Stage 3: Neural Inverse Synth Inference
+        audio_tensor = (
+            torch.from_numpy(np.asarray(one_shot.audio, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device)
+        )
+        with torch.no_grad():
+            raw_pred = self.model.predict_params(audio_tensor)
+
+        predicted_params: dict[str, float] = {
+            str(k): float(np.clip(float(v), 0.0, 1.0)) for k, v in raw_pred.items()
+        }
+
+        # Optional: save normalized input one-shot WAV for A/B comparison
+        normalized_input_wav_path: Path | None = None
+        if render_preview:
+            normalized_input_wav_path = out_path.with_name(
+                f"{out_path.stem}_input_oneshot.wav"
+            )
+            _write_wav(
+                normalized_input_wav_path,
+                one_shot.audio,
+                one_shot.sample_rate,
+            )
+
+        # Stage 4: Preset Export & Preview Render
+        sidecar_path = out_path.with_suffix(".params.json")
+        preset_path: Path | None = None
+        preview_wav_path: Path | None = None
+        export_metadata: dict[str, Any] = {
+            "source_audio": str(in_path),
+            "target": target,
+            "checkpoint": str(self.checkpoint_path) if self.checkpoint_path else None,
+            "extraction": extraction_metadata,
+            "normalization": one_shot.metadata,
+        }
+
+        if self.enable_synth_export:
+            host = self._get_synth_host()
+            exported = host.export_preset(
+                output_path=out_path,
+                config=self.config,
+                predicted_params=predicted_params,
+                metadata=export_metadata,
+            )
+            if exported == out_path and out_path.exists():
+                preset_path = out_path
+
+            if render_preview:
+                preview_audio = host.render_note(
+                    contract=self.config.audio_contract,
+                    normalize=True,
+                )
+                preview_wav_path = out_path.with_name(f"{out_path.stem}_preview.wav")
+                _write_wav(
+                    preview_wav_path,
+                    preview_audio,
+                    self.config.audio_contract.sample_rate,
+                )
+        else:
+            payload = {
+                "instrument": self.config.instrument,
+                "schema_version": self.config.schema_version,
+                "vst_state_saved": False,
+                "preset_file": str(out_path),
+                "parameters": {k: round(float(v), 6) for k, v in predicted_params.items()},
+                "metadata": export_metadata,
+            }
+            sidecar_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        return PipelineResult(
+            input_path=in_path,
+            target=target,
+            predicted_params=predicted_params,
+            preset_path=preset_path,
+            params_json_path=sidecar_path,
+            normalized_input_wav_path=normalized_input_wav_path,
+            preview_wav_path=preview_wav_path,
+            one_shot=one_shot,
+            extraction_metadata=extraction_metadata,
+            normalization_metadata=dict(one_shot.metadata),
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run end-to-end audio-to-Serum-2 inverse synthesis."
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to input audio file (full mix or pre-isolated stem).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="Path to trained InverseSynthModel `.pt` checkpoint.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Output preset path (e.g. outputs/pred.SerumPreset).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional explicit parameter schema JSON (defaults to checkpoint config_dict).",
+    )
+    parser.add_argument(
+        "--target",
+        type=str,
+        default="bass",
+        help="Target instrument stem to extract (default: bass).",
+    )
+    parser.add_argument(
+        "--skip-separation",
+        action="store_true",
+        help="Skip Stage 1 stem separation (use when input is already an isolated bass stem/one-shot).",
+    )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        help="Disable saving normalized input one-shot WAV and rendered preview WAV.",
+    )
+    parser.add_argument(
+        "--no-vst",
+        action="store_true",
+        help="Skip Stage 4 Serum 2 VST3 hosting and only write the `.params.json` sidecar.",
+    )
+    parser.add_argument(
+        "--vst-path",
+        type=Path,
+        default=None,
+        help="Optional override path to Serum2.vst3 (defaults to SERUM_VST_PATH from .env).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["pedalboard", "dawdreamer"],
+        default="pedalboard",
+        help="VST3 host backend for Stage 4 export/preview.",
+    )
+    parser.add_argument(
+        "--pitch-backend",
+        choices=["auto", "basic-pitch", "crepe", "pyin", "autocorr"],
+        default="auto",
+        help="Stage 2 pitch detection backend.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Torch device override (e.g. 'cuda' or 'cpu').",
+    )
+    args = parser.parse_args(argv)
+
+    pipeline = InverseSynthPipeline(
+        checkpoint_path=args.checkpoint,
+        config_path=args.config,
+        vst_path=args.vst_path,
+        synth_backend=args.backend,
+        pitch_backend=args.pitch_backend,
+        device=args.device,
+        enable_synth_export=not args.no_vst,
+    )
+    result = pipeline.run(
+        audio_path=args.input,
+        output_preset_path=args.output,
+        target=args.target,
+        skip_separation=args.skip_separation,
+        render_preview=not args.no_preview,
+    )
+
+    print(f"Predicted {len(result.predicted_params)} Serum 2 parameters for '{result.input_path.name}'.")
+    print(f"  Params JSON : {result.params_json_path}")
+    if result.preset_path is not None:
+        print(f"  VST Preset  : {result.preset_path}")
+    if result.normalized_input_wav_path is not None:
+        print(f"  Input 1-Shot: {result.normalized_input_wav_path}")
+    if result.preview_wav_path is not None:
+        print(f"  Preview WAV : {result.preview_wav_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
