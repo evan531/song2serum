@@ -96,7 +96,8 @@
       "vst_index": 76,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "gated_by": "osc_b_enable"
     },
     {
       "name": "osc_b_wt_pos",
@@ -104,7 +105,8 @@
       "vst_index": 114,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.25
+      "mutation_sigma": 0.25,
+      "gated_by": "osc_b_enable"
     },
     {
       "name": "osc_b_unison_detune",
@@ -112,7 +114,8 @@
       "vst_index": 101,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "gated_by": "osc_b_enable"
     },
     {
       "name": "sub_enable",
@@ -129,7 +132,8 @@
       "vst_index": 194,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "gated_by": "sub_enable"
     },
     {
       "name": "sub_octave",
@@ -138,7 +142,8 @@
       "type": "categorical",
       "num_classes": 5,
       "range": [0.0, 1.0],
-      "mutation_prob": 0.2
+      "mutation_prob": 0.2,
+      "gated_by": "sub_enable"
     },
     {
       "name": "sub_shape",
@@ -147,7 +152,8 @@
       "type": "categorical",
       "num_classes": 6,
       "range": [0.0, 1.0],
-      "mutation_prob": 0.25
+      "mutation_prob": 0.25,
+      "gated_by": "sub_enable"
     },
     {
       "name": "filter_enable",
@@ -165,7 +171,8 @@
       "type": "categorical",
       "num_classes": 10,
       "range": [0.0, 1.0],
-      "mutation_prob": 0.2
+      "mutation_prob": 0.2,
+      "gated_by": "filter_enable"
     },
     {
       "name": "filter_cutoff",
@@ -173,7 +180,8 @@
       "vst_index": 205,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "gated_by": "filter_enable"
     },
     {
       "name": "filter_resonance",
@@ -181,7 +189,8 @@
       "vst_index": 206,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.15
+      "mutation_sigma": 0.15,
+      "gated_by": "filter_enable"
     },
     {
       "name": "filter_drive",
@@ -189,7 +198,8 @@
       "vst_index": 207,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "gated_by": "filter_enable"
     },
     {
       "name": "filter_mix",
@@ -197,7 +207,8 @@
       "vst_index": 209,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.15
+      "mutation_sigma": 0.15,
+      "gated_by": "filter_enable"
     },
     {
       "name": "env1_attack",

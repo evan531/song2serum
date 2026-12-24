@@ -182,18 +182,39 @@ class InverseSynthModel(nn.Module):
 
 
 class InverseSynthLoss(nn.Module):
-    """Combined MSE (continuous) + mean Cross-Entropy (categorical) loss."""
+    """Config-driven combined MSE (continuous) + Cross-Entropy (categorical) loss.
+
+    Supports:
+    - Rebalanced loss weighting (`continuous_weight`, `categorical_weight`).
+    - Categorical `label_smoothing` to prevent overconfident logit blowup.
+    - Conditional loss masking via `ParamSpec.gated_by` so disabled modules
+      (e.g., `osc_b_*` when `osc_b_enable == 0`) do not inject random label noise.
+    """
 
     def __init__(
         self,
         config: SynthConfig,
-        continuous_weight: float = 1.0,
+        continuous_weight: float = 10.0,
         categorical_weight: float = 1.0,
+        label_smoothing: float = 0.1,
     ) -> None:
         super().__init__()
         self.config = config
         self.continuous_weight = float(continuous_weight)
         self.categorical_weight = float(categorical_weight)
+        self.label_smoothing = float(label_smoothing)
+
+    def _gate_mask(
+        self,
+        gated_by: str | None,
+        targets: dict[str, Any],
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if gated_by and gated_by in targets.get("categorical", {}):
+            gate = targets["categorical"][gated_by].to(device=device)
+            return (gate > 0).to(dtype=torch.float32)
+        return torch.ones(batch_size, device=device, dtype=torch.float32)
 
     def forward(
         self,
@@ -202,10 +223,21 @@ class InverseSynthLoss(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         pred_cont: torch.Tensor = predictions["continuous"]
         device = pred_cont.device
+        batch_size = int(pred_cont.shape[0])
 
-        if self.config.num_continuous > 0:
+        cont_specs = self.config.continuous_params
+        if cont_specs:
             target_cont = targets["continuous"].to(device=device, dtype=pred_cont.dtype)
-            cont_loss = F.mse_loss(pred_cont, target_cont)
+            sq_err = (pred_cont - target_cont).pow(2)  # (B, num_cont)
+            masks = torch.stack(
+                [
+                    self._gate_mask(spec.gated_by, targets, batch_size, device)
+                    for spec in cont_specs
+                ],
+                dim=1,
+            ).to(dtype=sq_err.dtype)
+            denom = masks.sum().clamp_min(1.0)
+            cont_loss = (sq_err * masks).sum() / denom
         else:
             cont_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)
 
@@ -219,12 +251,25 @@ class InverseSynthLoss(nn.Module):
                 target_cls = targets["categorical"][spec.name].to(
                     device=device, dtype=torch.long
                 )
-                cat_losses.append(F.cross_entropy(logits, target_cls))
-                with torch.no_grad():
-                    preds = logits.argmax(dim=-1)
-                    correct_total += int((preds == target_cls).sum().item())
-                    count_total += int(target_cls.numel())
-            cat_loss = torch.stack(cat_losses).mean()
+                per_sample_ce = F.cross_entropy(
+                    logits,
+                    target_cls,
+                    reduction="none",
+                    label_smoothing=self.label_smoothing,
+                )
+                mask = self._gate_mask(spec.gated_by, targets, batch_size, device)
+                active = mask.sum()
+                if float(active.item()) > 0.0:
+                    cat_losses.append((per_sample_ce * mask).sum() / active)
+                    with torch.no_grad():
+                        preds = logits.argmax(dim=-1)
+                        active_bool = mask > 0.5
+                        correct_total += int(((preds == target_cls) & active_bool).sum().item())
+                        count_total += int(active_bool.sum().item())
+            if cat_losses:
+                cat_loss = torch.stack(cat_losses).mean()
+            else:
+                cat_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)
             cat_acc = correct_total / max(count_total, 1)
         else:
             cat_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)

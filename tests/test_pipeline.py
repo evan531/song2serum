@@ -379,3 +379,52 @@ def test_preset_index_retrieval_and_pipeline_integration(tmp_path: Path) -> None
     assert matches[0].rank == 1
 
 
+def test_conditional_loss_masking_and_spec_augment() -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    criterion = InverseSynthLoss(cfg, continuous_weight=10.0, label_smoothing=0.1)
+
+    cont_names = [p.name for p in cfg.continuous_params]
+    osc_b_level_idx = cont_names.index("osc_b_level")
+
+    # Build identical predictions and targets, with osc_b_enable=0
+    pred_cont = torch.full((2, cfg.num_continuous), 0.5)
+    targ_cont_a = torch.full((2, cfg.num_continuous), 0.5)
+    targ_cont_b = targ_cont_a.clone()
+    targ_cont_b[:, osc_b_level_idx] = 0.0  # large error, but osc_b is disabled!
+
+    pred_cat = {
+        p.name: torch.zeros((2, p.num_classes or 2)) for p in cfg.categorical_params
+    }
+    targ_cat = {p.name: torch.zeros(2, dtype=torch.long) for p in cfg.categorical_params}
+
+    _, m_a = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_cont_a, "categorical": targ_cat},
+    )
+    _, m_b = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_cont_b, "categorical": targ_cat},
+    )
+    assert m_a["continuous_mse"] == pytest.approx(0.0, abs=1e-7)
+    assert m_b["continuous_mse"] == pytest.approx(0.0, abs=1e-7)
+
+    # When osc_b_enable=1, the error on osc_b_level MUST count
+    targ_cat_on = dict(targ_cat)
+    targ_cat_on["osc_b_enable"] = torch.ones(2, dtype=torch.long)
+    _, m_on = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_cont_b, "categorical": targ_cat_on},
+    )
+    assert m_on["continuous_mse"] > 0.0
+
+    # SpecAugment: deterministic in eval(), active in train()
+    enc = AudioEncoder(latent_dim=32, spec_augment=True)
+    mel = torch.ones((2, 1, 128, 80), dtype=torch.float32)
+    enc.eval()
+    with torch.no_grad():
+        e1 = enc.forward_from_mel(mel)
+        e2 = enc.forward_from_mel(mel)
+    assert torch.allclose(e1, e2)
+
+
+

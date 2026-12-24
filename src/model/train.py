@@ -128,6 +128,69 @@ def _save_checkpoint(
     torch.save(payload, path)
 
 
+@torch.no_grad()
+def _evaluate_per_param(
+    model: InverseSynthModel,
+    loader: DataLoader[dict[str, Any]],
+    config: SynthConfig,
+    device: torch.device,
+    is_mel: bool = False,
+) -> dict[str, dict[str, float]]:
+    """Compute masked per-parameter validation MSE (continuous) and accuracy (categorical)."""
+    model.eval()
+    cont_specs = config.continuous_params
+    cat_specs = config.categorical_params
+
+    cont_sq_sum = {p.name: 0.0 for p in cont_specs}
+    cont_count = {p.name: 0.0 for p in cont_specs}
+    cat_correct = {p.name: 0 for p in cat_specs}
+    cat_count = {p.name: 0 for p in cat_specs}
+
+    for batch in loader:
+        audio = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
+        preds = model(audio, is_mel=is_mel)
+        b = int(audio.shape[0])
+
+        cat_targets = {
+            k: v.to(device, non_blocking=(device.type == "cuda"))
+            for k, v in batch["categorical"].items()
+        }
+
+        if cont_specs:
+            pred_c = preds["continuous"].float()
+            targ_c = batch["continuous"].to(device=device, dtype=torch.float32)
+            sq = (pred_c - targ_c).pow(2)
+            for idx, spec in enumerate(cont_specs):
+                if spec.gated_by and spec.gated_by in cat_targets:
+                    mask = (cat_targets[spec.gated_by] > 0).float()
+                else:
+                    mask = torch.ones(b, device=device, dtype=torch.float32)
+                cont_sq_sum[spec.name] += float((sq[:, idx] * mask).sum().item())
+                cont_count[spec.name] += float(mask.sum().item())
+
+        for spec in cat_specs:
+            logits = preds["categorical"][spec.name]
+            targ_cls = cat_targets[spec.name]
+            pred_cls = logits.argmax(dim=-1)
+            if spec.gated_by and spec.gated_by in cat_targets:
+                mask_b = cat_targets[spec.gated_by] > 0
+            else:
+                mask_b = torch.ones(b, device=device, dtype=torch.bool)
+            cat_correct[spec.name] += int(((pred_cls == targ_cls) & mask_b).sum().item())
+            cat_count[spec.name] += int(mask_b.sum().item())
+
+    return {
+        "continuous_mse": {
+            name: (cont_sq_sum[name] / max(cont_count[name], 1.0))
+            for name in cont_sq_sum
+        },
+        "categorical_acc": {
+            name: (cat_correct[name] / max(cat_count[name], 1))
+            for name in cat_correct
+        },
+    }
+
+
 def train(
     shards_dir: Path | str,
     config_path: Path | str = DEFAULT_CONFIG_PATH,
@@ -135,8 +198,14 @@ def train(
     epochs: int = 50,
     batch_size: int = 32,
     lr: float = 3e-4,
-    weight_decay: float = 1e-4,
-    val_fraction: float = 0.1,
+    weight_decay: float = 1e-3,
+    dropout: float = 0.25,
+    continuous_weight: float = 10.0,
+    categorical_weight: float = 1.0,
+    label_smoothing: float = 0.1,
+    spec_augment: bool = True,
+    patience: int = 8,
+    val_fraction: float = 0.15,
     num_workers: int = 2,
     latent_dim: int = 256,
     seed: int = 42,
@@ -186,11 +255,12 @@ def train(
         "latent_dim": int(latent_dim),
         "condition_dim": 0,
         "hidden_dim": int(latent_dim),
-        "dropout": 0.1,
+        "dropout": float(dropout),
     }
     encoder = AudioEncoder(
         sample_rate=model_kwargs["sample_rate"],
         latent_dim=model_kwargs["latent_dim"],
+        spec_augment=bool(spec_augment),
     )
     head = SerumParamHead(
         config=config,
@@ -200,7 +270,12 @@ def train(
         dropout=model_kwargs["dropout"],
     )
     model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
-    criterion = InverseSynthLoss(config=config)
+    criterion = InverseSynthLoss(
+        config=config,
+        continuous_weight=continuous_weight,
+        categorical_weight=categorical_weight,
+        label_smoothing=label_smoothing,
+    )
 
     if cache_mels:
         t0 = time.perf_counter()
@@ -267,6 +342,8 @@ def train(
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_grad_scaler else None
 
     best_val_loss = float("inf")
+    best_epoch = 0
+    epochs_without_improvement = 0
     best_path = ckpt_dir / "best.pt"
     last_path = ckpt_dir / "last.pt"
     history: list[dict[str, Any]] = []
@@ -275,7 +352,10 @@ def train(
         f"Training InverseSynthModel on {dev} | "
         f"train_samples={len(train_dataset)} "
         f"val_samples={len(val_dataset) if val_dataset is not None else 0} | "
-        f"continuous={config.num_continuous} categorical={config.num_categorical}"
+        f"continuous={config.num_continuous} categorical={config.num_categorical} | "
+        f"w_cont={continuous_weight:g} w_cat={categorical_weight:g} "
+        f"ls={label_smoothing:g} drop={dropout:g} wd={weight_decay:g} "
+        f"spec_aug={spec_augment} patience={patience}"
     )
 
     for epoch in range(1, epochs + 1):
@@ -338,6 +418,8 @@ def train(
         )
         if monitor_loss < best_val_loss:
             best_val_loss = monitor_loss
+            best_epoch = epoch
+            epochs_without_improvement = 0
             _save_checkpoint(
                 path=best_path,
                 model=model,
@@ -346,12 +428,41 @@ def train(
                 epoch=epoch,
                 val_loss=monitor_loss,
             )
+        else:
+            epochs_without_improvement += 1
+            if patience > 0 and epochs_without_improvement >= patience:
+                print(
+                    f"Early stopping at epoch {epoch:03d} "
+                    f"(no val_loss improvement for {patience} epochs; best was epoch {best_epoch:03d} "
+                    f"with val_loss={best_val_loss:.4f})."
+                )
+                break
+
+    per_param_metrics: dict[str, dict[str, float]] = {}
+    eval_loader = val_loader if val_loader is not None else train_loader
+    if best_path.exists():
+        best_ckpt = torch.load(str(best_path), map_location=dev, weights_only=False)
+        model.load_state_dict(best_ckpt["model_state_dict"])
+    per_param_metrics = _evaluate_per_param(
+        model=model,
+        loader=eval_loader,
+        config=config,
+        device=dev,
+        is_mel=cache_mels,
+    )
+    print(f"\nBest checkpoint (epoch {best_epoch:03d}) per-parameter validation summary:")
+    for name, mse in sorted(per_param_metrics["continuous_mse"].items(), key=lambda kv: kv[1]):
+        print(f"  [cont] {name:<24s} mse={mse:.4f}")
+    for name, acc in sorted(per_param_metrics["categorical_acc"].items(), key=lambda kv: -kv[1]):
+        print(f"  [cat ] {name:<24s} acc={acc:.3f}")
 
     return {
         "best_val_loss": best_val_loss,
+        "best_epoch": best_epoch,
         "best_checkpoint": best_path,
         "last_checkpoint": last_path,
         "history": history,
+        "per_param_metrics": per_param_metrics,
     }
 
 
@@ -366,8 +477,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument("--weight-decay", type=float, default=1e-3)
+    parser.add_argument("--dropout", type=float, default=0.25)
+    parser.add_argument("--continuous-weight", type=float, default=10.0)
+    parser.add_argument("--categorical-weight", type=float, default=1.0)
+    parser.add_argument("--label-smoothing", type=float, default=0.1)
+    parser.add_argument("--patience", type=int, default=8)
+    parser.add_argument("--no-spec-augment", action="store_true")
+    parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--latent-dim", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
@@ -387,6 +504,12 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        dropout=args.dropout,
+        continuous_weight=args.continuous_weight,
+        categorical_weight=args.categorical_weight,
+        label_smoothing=args.label_smoothing,
+        spec_augment=not args.no_spec_augment,
+        patience=args.patience,
         val_fraction=args.val_fraction,
         num_workers=args.num_workers,
         latent_dim=args.latent_dim,

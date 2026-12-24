@@ -122,6 +122,12 @@ class AudioEncoder(nn.Module):
         latent_dim: int = 256,
         channels: Sequence[int] = (32, 64, 128, 256),
         log_eps: float = 1e-6,
+        spec_augment: bool = False,
+        freq_mask_param: int = 12,
+        time_mask_param: int = 16,
+        num_freq_masks: int = 2,
+        num_time_masks: int = 2,
+        mel_noise_std: float = 0.02,
     ) -> None:
         super().__init__()
         if not channels:
@@ -136,6 +142,12 @@ class AudioEncoder(nn.Module):
         self.f_max = float(sample_rate / 2.0 if f_max is None else f_max)
         self.latent_dim = int(latent_dim)
         self.log_eps = float(log_eps)
+        self.spec_augment = bool(spec_augment)
+        self.freq_mask_param = int(freq_mask_param)
+        self.time_mask_param = int(time_mask_param)
+        self.num_freq_masks = int(num_freq_masks)
+        self.num_time_masks = int(num_time_masks)
+        self.mel_noise_std = float(mel_noise_std)
         self._frozen = False
 
         # Pure PyTorch buffers so `.to(device)` moves front-end automatically
@@ -224,9 +236,36 @@ class AudioEncoder(nn.Module):
             return super().train(False)
         return super().train(mode)
 
+    def _apply_spec_augment(self, log_mel: torch.Tensor) -> torch.Tensor:
+        """Apply light SpecAugment (freq/time masking + Mel jitter) during training."""
+        x = log_mel.clone()
+        _b, _c, n_mels, n_frames = x.shape
+
+        if self.mel_noise_std > 0.0:
+            x = x + torch.randn_like(x) * self.mel_noise_std
+
+        if self.freq_mask_param > 0 and self.num_freq_masks > 0 and n_mels > 1:
+            max_f = min(self.freq_mask_param, n_mels - 1)
+            for _ in range(self.num_freq_masks):
+                f = int(torch.randint(0, max_f + 1, (1,)).item())
+                if f > 0:
+                    f0 = int(torch.randint(0, n_mels - f + 1, (1,)).item())
+                    x[:, :, f0 : f0 + f, :] = 0.0
+
+        if self.time_mask_param > 0 and self.num_time_masks > 0 and n_frames > 1:
+            max_t = min(self.time_mask_param, n_frames - 1)
+            for _ in range(self.num_time_masks):
+                t = int(torch.randint(0, max_t + 1, (1,)).item())
+                if t > 0:
+                    t0 = int(torch.randint(0, n_frames - t + 1, (1,)).item())
+                    x[:, :, :, t0 : t0 + t] = 0.0
+
+        return x
+
     def forward_from_mel(self, log_mel: torch.Tensor) -> torch.Tensor:
         """Encode a precomputed `(B, 1, n_mels, T_frames)` Log-Mel tensor into `(B, latent_dim)`."""
-        x = self.input_norm(log_mel)
+        x = self._apply_spec_augment(log_mel) if (self.training and self.spec_augment) else log_mel
+        x = self.input_norm(x)
         x = self.stem(x)
         x = self.stages(x)
 

@@ -98,6 +98,7 @@ class ParamSpec:
     num_classes: int | None = None
     mutation_sigma: float = 0.2
     mutation_prob: float = 0.25
+    gated_by: str | None = None
 
     def __post_init__(self) -> None:
         if self.type not in ("continuous", "categorical"):
@@ -193,6 +194,7 @@ class SynthConfig:
                         if p.type == "categorical"
                         else {"mutation_sigma": p.mutation_sigma}
                     ),
+                    **({"gated_by": p.gated_by} if p.gated_by else {}),
                 }
                 for p in self.parameters
             ],
@@ -230,6 +232,7 @@ class SynthConfig:
                     num_classes=entry.get("num_classes"),
                     mutation_sigma=float(entry.get("mutation_sigma", 0.2)),
                     mutation_prob=float(entry.get("mutation_prob", 0.25)),
+                    gated_by=entry.get("gated_by"),
                 )
             )
         if not params:

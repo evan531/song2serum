@@ -77,6 +77,7 @@ def _synth_config_from_dict(raw: dict[str, Any]) -> SynthConfig:
                 num_classes=entry.get("num_classes"),
                 mutation_sigma=float(entry.get("mutation_sigma", 0.2)),
                 mutation_prob=float(entry.get("mutation_prob", 0.25)),
+                gated_by=entry.get("gated_by"),
             )
         )
 
