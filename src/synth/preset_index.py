@@ -12,7 +12,10 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import multiprocessing
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -145,6 +148,118 @@ class PresetIndex:
         ]
 
 
+def _encode_batch(
+    encoder: Any,
+    audios: list[np.ndarray],
+    device: str,
+) -> list[np.ndarray]:
+    if not audios:
+        return []
+    batch_tensor = torch.from_numpy(np.stack(audios, axis=0)).to(
+        device=device, dtype=torch.float32
+    )
+    with torch.no_grad():
+        embs = encoder(batch_tensor).detach().cpu().numpy().astype(np.float32)
+    norms = np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
+    embs = embs / norms
+    return [embs[i] for i in range(embs.shape[0])]
+
+
+def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
+    """Top-level Windows spawn-safe worker for parallel preset rendering & encoding."""
+    from src.pipeline import load_inverse_synth_checkpoint
+
+    # Prevent PyTorch OpenMP thread oversubscription across parallel VST workers
+    torch.set_num_threads(1)
+
+    worker_id = int(payload["worker_id"])
+    preset_paths = [Path(p) for p in payload["preset_paths"]]
+    min_rms = float(payload["min_rms"])
+    batch_size = int(payload["encode_batch_size"])
+    device = str(payload["device"])
+
+    model, cfg = load_inverse_synth_checkpoint(
+        checkpoint_path=Path(payload["checkpoint_path"]),
+        device=device,
+        explicit_config_path=(
+            Path(payload["config_path"]) if payload["config_path"] else None
+        ),
+    )
+    host = SerumHost(
+        vst_path=Path(payload["vst_path"]),
+        sample_rate=cfg.audio_contract.sample_rate,
+        backend=payload["backend"],
+        plugin_name=payload["plugin_name"],
+    )
+
+    indexed_paths: list[str] = []
+    embeddings_list: list[np.ndarray] = []
+    pending_paths: list[str] = []
+    pending_audios: list[np.ndarray] = []
+    skipped_load = 0
+    skipped_invalid = 0
+    skipped_silent = 0
+
+    t0 = time.perf_counter()
+    for idx, preset_path in enumerate(preset_paths, start=1):
+        try:
+            loaded_ok = host.load_preset(preset_path)
+        except Exception:
+            loaded_ok = False
+        if not loaded_ok:
+            skipped_load += 1
+            continue
+
+        audio = host.render_note(contract=cfg.audio_contract, normalize=False)
+        if not np.all(np.isfinite(audio)):
+            skipped_invalid += 1
+            continue
+
+        rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+        if rms < min_rms:
+            skipped_silent += 1
+            continue
+
+        audio, _ = peak_normalize(audio, target_peak=0.99)
+        pending_paths.append(str(preset_path))
+        pending_audios.append(np.asarray(audio, dtype=np.float32))
+
+        if len(pending_audios) >= batch_size:
+            embeddings_list.extend(_encode_batch(model.encoder, pending_audios, device))
+            indexed_paths.extend(pending_paths)
+            pending_audios.clear()
+            pending_paths.clear()
+
+        if idx % 50 == 0:
+            elapsed = time.perf_counter() - t0
+            rate = idx / max(elapsed, 1e-6)
+            print(
+                f"  [Worker {worker_id:02d}] {idx}/{len(preset_paths)} presets "
+                f"({rate:.1f}/s)",
+                flush=True,
+            )
+
+    if pending_audios:
+        embeddings_list.extend(_encode_batch(model.encoder, pending_audios, device))
+        indexed_paths.extend(pending_paths)
+
+    elapsed = time.perf_counter() - t0
+    emb_arr = (
+        np.stack(embeddings_list, axis=0).astype(np.float32)
+        if embeddings_list
+        else np.empty((0, 0), dtype=np.float32)
+    )
+    return {
+        "worker_id": worker_id,
+        "indexed_paths": indexed_paths,
+        "embeddings": emb_arr,
+        "skipped_load": skipped_load,
+        "skipped_invalid": skipped_invalid,
+        "skipped_silent": skipped_silent,
+        "elapsed_sec": elapsed,
+    }
+
+
 def build_preset_index(
     checkpoint_path: Path | str,
     output_path: Path | str,
@@ -157,6 +272,8 @@ def build_preset_index(
     max_presets: int | None = None,
     min_rms: float = 1e-4,
     device: str | None = None,
+    workers: int = 1,
+    encode_batch_size: int = 16,
     host: SerumHost | None = None,
     model: Any | None = None,
     config: SynthConfig | None = None,
@@ -164,6 +281,7 @@ def build_preset_index(
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
     from src.pipeline import load_inverse_synth_checkpoint
 
+    t_start = time.perf_counter()
     env = EnvSettings.from_env()
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -188,81 +306,163 @@ def build_preset_index(
 
     resolved_presets_dir = Path(presets_dir) if presets_dir is not None else env.presets_dir
     keywords = cfg.preset_filter_keywords if use_keyword_filter else None
-    presets = discover_presets(resolved_presets_dir, keywords=keywords)
+    all_presets = discover_presets(resolved_presets_dir, keywords=keywords)
+
+    # Pre-skip legacy .fxp files when using pedalboard + Serum 2 so worker splits are even
+    skipped_load = 0
+    if backend == "pedalboard" and host is None:
+        presets = [p for p in all_presets if p.suffix.lower() in {".serumpreset", ".vstpreset"}]
+        skipped_load = len(all_presets) - len(presets)
+        if skipped_load > 0:
+            print(
+                f"Skipping {skipped_load} legacy .fxp presets (indexing {len(presets)} Serum 2 presets)."
+            )
+    else:
+        presets = all_presets
+
     if max_presets is not None and max_presets > 0:
         presets = presets[: int(max_presets)]
 
     if not presets:
         raise FileNotFoundError(
-            f"No presets found in '{resolved_presets_dir}' "
-            f"(keyword_filter={use_keyword_filter})."
+            f"No loadable presets found in '{resolved_presets_dir}' "
+            f"(discovered={len(all_presets)}, keyword_filter={use_keyword_filter})."
         )
-
-    if host is None:
-        resolved_vst = Path(vst_path) if vst_path is not None else env.serum_vst_path
-        resolved_plugin_name = plugin_name if plugin_name is not None else env.serum_plugin_name
-        host = SerumHost(
-            vst_path=resolved_vst,
-            sample_rate=cfg.audio_contract.sample_rate,
-            backend=backend,
-            plugin_name=resolved_plugin_name,
-        )
-
-    try:
-        from tqdm import tqdm
-
-        iterator = tqdm(presets, desc="Indexing presets", unit="preset")
-    except ImportError:
-        iterator = presets
 
     indexed_paths: list[str] = []
     embeddings_list: list[np.ndarray] = []
-    skipped_load = 0
     skipped_invalid = 0
     skipped_silent = 0
 
-    for preset_path in iterator:
-        try:
-            loaded_ok = host.load_preset(preset_path)
-        except Exception:
-            loaded_ok = False
-        if not loaded_ok:
-            skipped_load += 1
-            continue
+    resolved_vst = Path(vst_path) if vst_path is not None else env.serum_vst_path
+    resolved_plugin_name = plugin_name if plugin_name is not None else env.serum_plugin_name
 
-        audio = host.render_note(contract=cfg.audio_contract, normalize=False)
-        if not np.all(np.isfinite(audio)):
-            skipped_invalid += 1
-            continue
-
-        rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
-        if rms < min_rms:
-            skipped_silent += 1
-            continue
-
-        audio, _ = peak_normalize(audio, target_peak=0.99)
-        audio_tensor = (
-            torch.from_numpy(np.asarray(audio, dtype=np.float32))
-            .unsqueeze(0)
-            .to(resolved_device)
+    # Parallel path when workers > 1 and no pre-constructed host/model was injected
+    if workers > 1 and host is None and model is None and len(presets) >= 2:
+        num_workers = max(1, min(int(workers), len(presets)))
+        worker_device = "cpu" if device is None else device
+        print(
+            f"Indexing {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"(encoder device='{worker_device}')..."
         )
-        with torch.no_grad():
-            emb = loaded_model.encoder(audio_tensor)
+        ctx = multiprocessing.get_context("spawn")
+        per_worker_results: list[dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx) as pool:
+            futures = []
+            for w_idx in range(num_workers):
+                # Round-robin slice balances heavy/light presets across workers
+                slice_paths = presets[w_idx::num_workers]
+                payload = {
+                    "worker_id": w_idx,
+                    "preset_paths": [str(p) for p in slice_paths],
+                    "checkpoint_path": str(checkpoint_path),
+                    "config_path": str(config_path) if config_path is not None else None,
+                    "vst_path": str(resolved_vst),
+                    "plugin_name": resolved_plugin_name,
+                    "backend": backend,
+                    "min_rms": min_rms,
+                    "encode_batch_size": max(1, int(encode_batch_size)),
+                    "device": worker_device,
+                }
+                futures.append(pool.submit(_index_worker_entry, payload))
 
-        emb_vec = emb[0].detach().cpu().numpy().astype(np.float32)
-        emb_vec = emb_vec / max(float(np.linalg.norm(emb_vec)), 1e-8)
+            for fut in as_completed(futures):
+                res = fut.result()
+                per_worker_results.append(res)
+                rate = len(res["indexed_paths"]) / max(res["elapsed_sec"], 1e-6)
+                print(
+                    f"  Worker {res['worker_id']:02d} done: {len(res['indexed_paths'])} indexed "
+                    f"in {res['elapsed_sec']:.1f}s ({rate:.1f}/s)"
+                )
 
-        indexed_paths.append(str(preset_path))
-        embeddings_list.append(emb_vec)
+        per_worker_results.sort(key=lambda r: r["worker_id"])
+        for res in per_worker_results:
+            skipped_load += int(res["skipped_load"])
+            skipped_invalid += int(res["skipped_invalid"])
+            skipped_silent += int(res["skipped_silent"])
+            if res["indexed_paths"]:
+                indexed_paths.extend(res["indexed_paths"])
+                embeddings_list.append(res["embeddings"])
 
-    if not embeddings_list:
+        embeddings_arr = (
+            np.concatenate(embeddings_list, axis=0).astype(np.float32)
+            if embeddings_list
+            else np.empty((0, 0), dtype=np.float32)
+        )
+    else:
+        if host is None:
+            host = SerumHost(
+                vst_path=resolved_vst,
+                sample_rate=cfg.audio_contract.sample_rate,
+                backend=backend,
+                plugin_name=resolved_plugin_name,
+            )
+
+        try:
+            from tqdm import tqdm
+
+            iterator = tqdm(presets, desc="Indexing presets", unit="preset")
+        except ImportError:
+            iterator = presets
+
+        pending_paths: list[str] = []
+        pending_audios: list[np.ndarray] = []
+        batch_sz = max(1, int(encode_batch_size))
+
+        for preset_path in iterator:
+            try:
+                loaded_ok = host.load_preset(preset_path)
+            except Exception:
+                loaded_ok = False
+            if not loaded_ok:
+                skipped_load += 1
+                continue
+
+            audio = host.render_note(contract=cfg.audio_contract, normalize=False)
+            if not np.all(np.isfinite(audio)):
+                skipped_invalid += 1
+                continue
+
+            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+            if rms < min_rms:
+                skipped_silent += 1
+                continue
+
+            audio, _ = peak_normalize(audio, target_peak=0.99)
+            pending_paths.append(str(preset_path))
+            pending_audios.append(np.asarray(audio, dtype=np.float32))
+
+            if len(pending_audios) >= batch_sz:
+                embeddings_list.extend(_encode_batch(loaded_model.encoder, pending_audios, resolved_device))
+                indexed_paths.extend(pending_paths)
+                pending_audios.clear()
+                pending_paths.clear()
+
+        if pending_audios:
+            embeddings_list.extend(_encode_batch(loaded_model.encoder, pending_audios, resolved_device))
+            indexed_paths.extend(pending_paths)
+
+        embeddings_arr = (
+            np.stack(embeddings_list, axis=0).astype(np.float32)
+            if embeddings_list
+            else np.empty((0, 0), dtype=np.float32)
+        )
+
+    if len(indexed_paths) == 0:
         raise RuntimeError(
             f"Failed to index any presets from '{resolved_presets_dir}' "
-            f"(discovered={len(presets)}, skipped_load={skipped_load}, "
+            f"(discovered={len(all_presets)}, skipped_load={skipped_load}, "
             f"skipped_silent={skipped_silent}, skipped_invalid={skipped_invalid})."
         )
 
-    embeddings_arr = np.stack(embeddings_list, axis=0).astype(np.float32)
+    elapsed_total = time.perf_counter() - t_start
+    unique_count = int(len(np.unique(np.round(embeddings_arr, 4), axis=0)))
+    print(
+        f"Indexed {len(indexed_paths)} presets ({unique_count} unique embeddings) "
+        f"in {elapsed_total:.1f}s ({len(indexed_paths) / max(elapsed_total, 1e-6):.1f} presets/s) | "
+        f"skipped_load={skipped_load}, skipped_silent={skipped_silent}, skipped_invalid={skipped_invalid}"
+    )
+
     index = PresetIndex(
         preset_paths=indexed_paths,
         embeddings=embeddings_arr,
@@ -273,8 +473,9 @@ def build_preset_index(
             "schema_version": cfg.schema_version,
             "sample_rate": cfg.audio_contract.sample_rate,
             "use_keyword_filter": use_keyword_filter,
-            "num_discovered": len(presets),
+            "num_discovered": len(all_presets),
             "num_indexed": len(indexed_paths),
+            "unique_embeddings": unique_count,
             "skipped_load": skipped_load,
             "skipped_silent": skipped_silent,
             "skipped_invalid": skipped_invalid,
@@ -353,6 +554,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Torch device override (e.g. 'cuda' or 'cpu').",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of parallel Serum 2 worker processes (e.g. 6-8 on multi-core CPUs).",
+    )
+    parser.add_argument(
+        "--encode-batch-size",
+        type=int,
+        default=16,
+        help="Batch size for AudioEncoder inference per worker (default: 16).",
+    )
     args = parser.parse_args(argv)
 
     index = build_preset_index(
@@ -367,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
         max_presets=args.max_presets,
         min_rms=args.min_rms,
         device=args.device,
+        workers=args.workers,
+        encode_batch_size=args.encode_batch_size,
     )
     print(
         f"Saved PresetIndex with {len(index)} presets "
