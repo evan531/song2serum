@@ -376,7 +376,8 @@ class SerumHost:
         mono = pad_or_trim(mono, spec.num_samples)
         if normalize:
             mono, _ = peak_normalize(mono, target_peak=0.99)
-        return validate_dry_one_shot(mono, spec, spec.sample_rate)
+            return validate_dry_one_shot(mono, spec, spec.sample_rate)
+        return mono
 
     def export_preset(
         self,

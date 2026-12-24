@@ -237,6 +237,11 @@ def _run_generation_loop(
             host.set_schema_params(config, vst_vals)
 
             audio = host.render_note(contract=config.audio_contract, normalize=False)
+            if not np.all(np.isfinite(audio)):
+                skipped_silent += 1
+                remaining_for_preset -= 1
+                continue
+
             rms = float(np.sqrt(np.mean(audio * audio)))
             if rms < min_rms:
                 skipped_silent += 1
