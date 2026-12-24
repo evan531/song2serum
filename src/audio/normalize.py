@@ -258,17 +258,29 @@ class BassOneShotNormalizer:
                     end_sec=end_idx / float(sr),
                     midi_pitch=float(self.contract.target_midi_note),
                     confidence=0.0,
-                    backend="disabled",
+                    backend="manual",
                 )
             else:
                 note = self._detect_best_note(sliced_raw, sr)
+        elif self.pitch_shift_mode == "none":
+            # When pitch shifting is disabled (e.g. FM/riddim/dubstep growls with pitch movement),
+            # slice the cleanest full 2.0s window snapped to a loud bass onset instead of letting
+            # a flat-pitch tracker chop the note into a tiny fragment.
+            start_idx, end_idx = self._find_best_onset_window(mono, sr)
+            sliced_raw = mono[start_idx:end_idx]
+            note = _DetectedNote(
+                start_sec=start_idx / float(sr),
+                end_sec=end_idx / float(sr),
+                midi_pitch=float(self.contract.target_midi_note),
+                confidence=0.0,
+                backend="onset_energy",
+            )
         else:
             note = self._detect_best_note(mono, sr)
             start_idx = max(0, int(round(note.start_sec * sr)))
             end_idx = min(len(mono), int(round(note.end_sec * sr)))
             if end_idx - start_idx < int(0.05 * sr):
-                start_idx = 0
-                end_idx = min(len(mono), self.contract.num_samples)
+                start_idx, end_idx = self._find_best_onset_window(mono, sr)
             sliced_raw = mono[start_idx:end_idx]
 
         sliced = apply_edge_fades(sliced_raw, sr)
@@ -314,6 +326,54 @@ class BassOneShotNormalizer:
             "original_peak": round(orig_peak, 6),
         }
         return DryOneShot(audio=validated, sample_rate=sr, metadata=metadata)
+
+    def _find_best_onset_window(self, mono: np.ndarray, sr: int) -> tuple[int, int]:
+        """Find a full `contract.duration_sec` window snapped to a strong bass hit onset."""
+        n = len(mono)
+        win = min(n, self.contract.num_samples)
+        if n <= win:
+            return 0, n
+
+        # Compute short-time RMS envelope (10ms hop, 25ms frame)
+        hop = max(1, int(0.010 * sr))
+        frame = max(hop, int(0.025 * sr))
+        num_frames = max(1, 1 + (n - frame) // hop)
+        rms = np.empty(num_frames, dtype=np.float32)
+        for i in range(num_frames):
+            seg = mono[i * hop : i * hop + frame]
+            rms[i] = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+
+        max_rms = float(np.max(rms))
+        if max_rms < 1e-6:
+            return 0, win
+
+        # Positive energy flux highlights note attacks/onsets
+        flux = np.maximum(0.0, np.diff(rms, prepend=0.0))
+        max_start_idx = n - win
+        max_start_frame = min(num_frames - 1, max_start_idx // hop)
+
+        # Find the loudest valid full-length 2.0s window first
+        win_frames = max(1, win // hop)
+        best_win_frame = 0
+        best_win_energy = -1.0
+        for f_idx in range(0, max_start_frame + 1, 5):
+            e = float(np.mean(rms[f_idx : f_idx + win_frames] ** 2))
+            if e > best_win_energy:
+                best_win_energy = e
+                best_win_frame = f_idx
+
+        # Snap to the strongest nearby attack onset inside the first 0.5s of that loud window
+        search_end = min(max_start_frame + 1, best_win_frame + int(0.50 / 0.010))
+        search_start = max(0, best_win_frame - int(0.15 / 0.010))
+        onset_candidates = flux[search_start:search_end]
+        if onset_candidates.size > 0 and float(np.max(onset_candidates)) > 0.05 * max_rms:
+            best_onset_frame = search_start + int(np.argmax(onset_candidates))
+        else:
+            best_onset_frame = best_win_frame
+
+        # Back up 5ms before peak flux to preserve transient attack
+        start_idx = max(0, min(best_onset_frame * hop - int(0.005 * sr), max_start_idx))
+        return start_idx, start_idx + win
 
     def _detect_best_note(self, mono: np.ndarray, sr: int) -> _DetectedNote:
         order: list[str]
@@ -545,10 +605,16 @@ class BassOneShotNormalizer:
             segments.append((seg_start, len(f0)))
 
         clip_peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+        clip_dur = len(mono) / float(sr)
+        min_tail_room = min(0.5, clip_dur * 0.5)
         best_seg: tuple[int, int] | None = None
         best_score = -1.0
         for s, e in segments:
             dur = (e - s) * frame_dur
+            seg_start_sec = s * frame_dur
+            # Reject tiny tail blips at the very end of the file
+            if clip_dur - seg_start_sec < min_tail_room:
+                continue
             start_sample = s * hop_length
             end_sample = min(len(mono), e * hop_length)
             seg_audio = mono[start_sample:end_sample]
@@ -568,22 +634,10 @@ class BassOneShotNormalizer:
                 best_seg = (s, e)
 
         if best_seg is None:
-            # No sufficiently loud voiced segment found -> signal fallback to next backend / loudest window
-            win_samples = min(len(mono), self.contract.num_samples)
-            step = max(1, int(0.1 * sr))
-            best_start = 0
-            best_rms = -1.0
-            for s_idx in range(0, max(1, len(mono) - win_samples + 1), step):
-                seg = mono[s_idx : s_idx + win_samples]
-                rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
-                if rms > best_rms:
-                    best_rms = rms
-                    best_start = s_idx
-            start_sec = best_start / float(sr)
-            end_sec = min(len(mono) / float(sr), start_sec + self.contract.duration_sec)
+            start_idx, end_idx = self._find_best_onset_window(mono, sr)
             return _DetectedNote(
-                start_sec=start_sec,
-                end_sec=end_sec,
+                start_sec=start_idx / float(sr),
+                end_sec=end_idx / float(sr),
                 midi_pitch=float(self.contract.target_midi_note),
                 confidence=0.0,
                 backend=backend,
@@ -593,10 +647,8 @@ class BassOneShotNormalizer:
         median_midi = float(np.median(midi_track[s:e]))
         mean_conf = float(np.mean(conf[s:e]))
         start_sec = max(0.0, s * frame_dur - 0.01)
-        end_sec = min(len(mono) / float(sr), start_sec + self.contract.duration_sec)
-        # Keep the slice tightly bounded to the detected note if shorter than 2s
-        detected_end_sec = min(len(mono) / float(sr), e * frame_dur + 0.05)
-        end_sec = min(end_sec, max(detected_end_sec, start_sec + self.min_note_sec))
+        # Keep the full 2.0s window from note onset (do not chop pitch-modulated bass early!)
+        end_sec = min(clip_dur, start_sec + self.contract.duration_sec)
 
         return _DetectedNote(
             start_sec=start_sec,
