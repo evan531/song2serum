@@ -7,7 +7,7 @@ import random
 import tarfile
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 
 import numpy as np
 import torch
@@ -79,8 +79,9 @@ class ShardedSerumDataset(Dataset[dict[str, Any]]):
         self.config = config
         self.max_open_shards = max(1, int(max_open_shards))
         self.shard_paths = self._normalize_shard_paths(shard_paths)
-        self._index: list[tuple[Path, str, str]] = []
-        self._tar_cache: OrderedDict[Path, tarfile.TarFile] = OrderedDict()
+        # (shard_path, flac_offset, flac_size, json_offset, json_size)
+        self._index: list[tuple[Path, int, int, int, int]] = []
+        self._file_cache: OrderedDict[Path, BinaryIO] = OrderedDict()
 
         self._build_index()
 
@@ -106,8 +107,8 @@ class ShardedSerumDataset(Dataset[dict[str, Any]]):
             if not shard_path.exists():
                 raise FileNotFoundError(f"Shard file not found: {shard_path}")
 
-            flacs: dict[str, str] = {}
-            jsons: dict[str, str] = {}
+            flacs: dict[str, tuple[int, int]] = {}
+            jsons: dict[str, tuple[int, int]] = {}
             order: list[str] = []
 
             with tarfile.open(shard_path, mode="r") as tar:
@@ -115,47 +116,50 @@ class ShardedSerumDataset(Dataset[dict[str, Any]]):
                     if not member.isfile():
                         continue
                     name = member.name
+                    span = (int(member.offset_data), int(member.size))
                     if name.endswith(".flac"):
                         sample_id = name[:-5]
-                        flacs[sample_id] = name
+                        flacs[sample_id] = span
                         if sample_id not in jsons:
                             order.append(sample_id)
                     elif name.endswith(".json"):
                         sample_id = name[:-5]
-                        jsons[sample_id] = name
+                        jsons[sample_id] = span
                         if sample_id not in flacs:
                             order.append(sample_id)
 
             for sample_id in order:
                 if sample_id in flacs and sample_id in jsons:
-                    self._index.append((shard_path, flacs[sample_id], jsons[sample_id]))
+                    f_off, f_size = flacs[sample_id]
+                    j_off, j_size = jsons[sample_id]
+                    self._index.append((shard_path, f_off, f_size, j_off, j_size))
 
-    def _get_tar(self, shard_path: Path) -> tarfile.TarFile:
-        tar = self._tar_cache.get(shard_path)
-        if tar is not None:
-            self._tar_cache.move_to_end(shard_path)
-            return tar
+    def _get_file(self, shard_path: Path) -> BinaryIO:
+        fh = self._file_cache.get(shard_path)
+        if fh is not None:
+            self._file_cache.move_to_end(shard_path)
+            return fh
 
-        if len(self._tar_cache) >= self.max_open_shards:
-            _, oldest = self._tar_cache.popitem(last=False)
+        if len(self._file_cache) >= self.max_open_shards:
+            _, oldest = self._file_cache.popitem(last=False)
             oldest.close()
 
-        tar = tarfile.open(shard_path, mode="r")
-        self._tar_cache[shard_path] = tar
-        return tar
+        fh = open(shard_path, "rb")
+        self._file_cache[shard_path] = fh
+        return fh
 
     def close(self) -> None:
-        while self._tar_cache:
-            _, tar = self._tar_cache.popitem(last=False)
+        while self._file_cache:
+            _, fh = self._file_cache.popitem(last=False)
             try:
-                tar.close()
+                fh.close()
             except Exception:
                 pass
 
     def __getstate__(self) -> dict[str, Any]:
         # Do not pickle open file handles across DataLoader worker processes
         state = self.__dict__.copy()
-        state["_tar_cache"] = OrderedDict()
+        state["_file_cache"] = OrderedDict()
         return state
 
     def __del__(self) -> None:
@@ -215,25 +219,20 @@ class ShardedSerumDataset(Dataset[dict[str, Any]]):
         return result
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        shard_path, flac_name, json_name = self._index[idx]
-        tar = self._get_tar(shard_path)
+        shard_path, flac_off, flac_size, json_off, json_size = self._index[idx]
+        fh = self._get_file(shard_path)
 
-        flac_file = tar.extractfile(flac_name)
-        json_file = tar.extractfile(json_name)
-        if flac_file is None or json_file is None:
-            raise IOError(
-                f"Failed to read members ({flac_name}, {json_name}) from {shard_path}"
-            )
-
-        flac_bytes = flac_file.read()
-        json_bytes = json_file.read()
+        fh.seek(flac_off)
+        flac_bytes = fh.read(flac_size)
+        fh.seek(json_off)
+        json_bytes = fh.read(json_size)
 
         audio_np, _sr = _decode_flac(flac_bytes)
         audio_np = self._enforce_audio_length(audio_np)
         audio_tensor = torch.from_numpy(audio_np.copy()).to(dtype=torch.float32)
 
         meta: dict[str, Any] = json.loads(json_bytes.decode("utf-8"))
-        sample_id = str(meta.get("sample_id", Path(flac_name).stem))
+        sample_id = str(meta.get("sample_id", f"{shard_path.stem}_{idx:06d}"))
 
         return {
             "audio": audio_tensor,

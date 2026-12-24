@@ -164,12 +164,14 @@ def train(
             val_dataset = None
 
     pin_memory = dev.type == "cuda"
+    persistent_workers = num_workers > 0
     train_loader: DataLoader[dict[str, Any]] = DataLoader(
         train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persistent_workers,
         drop_last=False,
     )
     val_loader: DataLoader[dict[str, Any]] | None = (
@@ -179,6 +181,7 @@ def train(
             shuffle=False,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent_workers,
             drop_last=False,
         )
         if val_dataset is not None
