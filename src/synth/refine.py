@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,35 @@ _INVALID_NON_FINITE_LOSS = 1e6
 _INVALID_SILENT_LOSS = 1e5
 
 
+# Additional pro Serum 2 sound-shaping controls (Macros, Filter 2, FX Rack)
+# tuned during closed-loop Serum-in-the-Loop refinement when exposed by Serum2.vst3.
+_FILTER2_ON_SPEC = ParamSpec(
+    name="filter_2_on",
+    vst_param_name="filter_2_on",
+    vst_index=214,
+    type="categorical",
+    num_classes=2,
+)
+EXTRA_REFINEMENT_SPECS: tuple[ParamSpec, ...] = (
+    ParamSpec(name="macro_1", vst_param_name="macro_1", vst_index=440, type="continuous"),
+    ParamSpec(name="macro_2", vst_param_name="macro_2", vst_index=441, type="continuous"),
+    ParamSpec(name="macro_3", vst_param_name="macro_3", vst_index=442, type="continuous"),
+    ParamSpec(name="macro_4", vst_param_name="macro_4", vst_index=443, type="continuous"),
+    ParamSpec(name="filter_2_cutoff", vst_param_name="filter_2_freq_hz", vst_index=216, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="filter_2_resonance", vst_param_name="filter_2_res", vst_index=217, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="filter_2_drive", vst_param_name="filter_2_drive", vst_index=218, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="filter_2_mix", vst_param_name="filter_2_wet", vst_index=220, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="fx_main_param_1", vst_param_name="fx_main_param_1", vst_index=471, type="continuous"),
+    ParamSpec(name="fx_main_param_2", vst_param_name="fx_main_param_2", vst_index=472, type="continuous"),
+    ParamSpec(name="fx_main_param_3", vst_param_name="fx_main_param_3", vst_index=473, type="continuous"),
+    ParamSpec(name="fx_main_param_4", vst_param_name="fx_main_param_4", vst_index=474, type="continuous"),
+    ParamSpec(name="fx_main_param_5", vst_param_name="fx_main_param_5", vst_index=475, type="continuous"),
+    ParamSpec(name="fx_main_param_6", vst_param_name="fx_main_param_6", vst_index=476, type="continuous"),
+    ParamSpec(name="fx_main_param_7", vst_param_name="fx_main_param_7", vst_index=477, type="continuous"),
+    ParamSpec(name="fx_main_param_8", vst_param_name="fx_main_param_8", vst_index=478, type="continuous"),
+)
+
+
 @dataclass
 class RefinementResult:
     """Result returned by `refine_preset_audio()`."""
@@ -54,6 +83,8 @@ class RefinementResult:
     steps_run: int
     accepted_steps: int
     best_audio: np.ndarray
+    extra_params: dict[str, float] = field(default_factory=dict)
+    render_midi_note: int | None = None
 
 
 class MultiResolutionSpectralDistance:
@@ -355,13 +386,19 @@ def _blend_params(
 def _render_candidate(
     host: SerumHost,
     contract: AudioContract,
+    midi_note: int | None = None,
 ) -> tuple[np.ndarray, bool, float]:
     """Render raw audio from `host`, check finiteness & raw RMS, and return peak-normalized clip."""
     try:
         try:
-            raw = host.render_note(contract=contract, normalize=False)
+            raw = host.render_note(
+                contract=contract, midi_note=midi_note, normalize=False
+            )
         except TypeError:
-            raw = host.render_note(contract=contract)
+            try:
+                raw = host.render_note(contract=contract, normalize=False)
+            except TypeError:
+                raw = host.render_note(contract=contract)
     except Exception:
         return np.zeros(contract.num_samples, dtype=np.float32), False, 0.0
 
@@ -379,9 +416,12 @@ def _evaluate_current_state(
     config: SynthConfig,
     scorer: MultiResolutionSpectralDistance,
     min_rms: float,
+    midi_note: int | None = None,
 ) -> tuple[float, bool, np.ndarray, float]:
     """Render and score the host's current state; returns `(loss, is_valid, norm_audio, rms)`."""
-    norm_audio, is_finite, rms = _render_candidate(host, config.audio_contract)
+    norm_audio, is_finite, rms = _render_candidate(
+        host, config.audio_contract, midi_note=midi_note
+    )
     if not is_finite:
         return _INVALID_NON_FINITE_LOSS, False, norm_audio, 0.0
     if rms < min_rms:
@@ -392,6 +432,39 @@ def _evaluate_current_state(
     if not math.isfinite(loss):
         loss = _INVALID_NON_FINITE_LOSS
     return loss, is_valid, norm_audio, rms
+
+
+def _get_active_extra_specs(host: SerumHost) -> tuple[list[ParamSpec], dict[str, float]]:
+    """Return active Serum 2 extra controls (Macros, Filter 2, FX Main) if exposed by live VST3."""
+    if not (
+        hasattr(host, "_plugin")
+        and host._plugin is not None
+        and hasattr(host._plugin, "parameters")
+        and hasattr(host, "get_param")
+        and hasattr(host, "set_param")
+    ):
+        return [], {}
+
+    live_params = host._plugin.parameters
+    filter2_active = True
+    try:
+        filter2_active = host.get_param(_FILTER2_ON_SPEC) >= 0.5
+    except Exception:
+        filter2_active = False
+
+    active_specs: list[ParamSpec] = []
+    values: dict[str, float] = {}
+    for spec in EXTRA_REFINEMENT_SPECS:
+        if spec.gated_by == "filter_2_on" and not filter2_active:
+            continue
+        if spec.vst_param_name not in live_params:
+            continue
+        try:
+            values[spec.name] = float(host.get_param(spec))
+            active_specs.append(spec)
+        except Exception:
+            continue
+    return active_specs, values
 
 
 def _get_active_continuous_specs(
@@ -455,6 +528,8 @@ def refine_preset_audio(
     min_rms: float = 1e-4,
     seed: int = 42,
     show_progress: bool = True,
+    render_midi_note: int | None = None,
+    include_extra_controls: bool = True,
 ) -> RefinementResult:
     """Run closed-loop Serum-in-the-Loop spectral refinement against `target_audio`.
 
@@ -523,6 +598,7 @@ def refine_preset_audio(
                 config=config,
                 scorer=scorer,
                 min_rms=min_rms,
+                midi_note=render_midi_note,
             )
             if not evaluated_any or _is_better_candidate(
                 pure_valid, pure_loss, best_valid, best_loss
@@ -543,6 +619,7 @@ def refine_preset_audio(
                     config=config,
                     scorer=scorer,
                     min_rms=min_rms,
+                    midi_note=render_midi_note,
                 )
                 if _is_better_candidate(blend_valid, blend_loss, best_valid, best_loss):
                     best_preset_path = preset_path
@@ -572,6 +649,7 @@ def refine_preset_audio(
             config=config,
             scorer=scorer,
             min_rms=min_rms,
+            midi_note=render_midi_note,
         )
         best_preset_path = None
         best_params = dict(start_params)
@@ -583,12 +661,20 @@ def refine_preset_audio(
 
     # ------------------------------------------------------------------
     # Phase 2: Adaptive (1+1)-ES + Targeted Coordinate Moves
+    # (Schema continuous knobs + Serum 2 Macros / Filter 2 / FX Main)
     # ------------------------------------------------------------------
     if best_preset_path is not None:
         host.load_preset(best_preset_path)
     host.set_schema_params(config, best_params)
 
-    active_specs = _get_active_continuous_specs(host, config, best_params)
+    schema_active_specs = _get_active_continuous_specs(host, config, best_params)
+    extra_specs, best_extra_params = (
+        _get_active_extra_specs(host) if include_extra_controls else ([], {})
+    )
+    extra_spec_by_name = {s.name: s for s in extra_specs}
+    schema_param_names = {s.name for s in config.parameters}
+    active_specs = schema_active_specs + extra_specs
+
     total_steps = max(0, int(steps))
     steps_run = 0
     accepted_steps = 0
@@ -612,12 +698,13 @@ def refine_preset_audio(
         for step_idx in iterator:
             steps_run += 1
             trial_params = dict(best_params)
+            trial_extra = dict(best_extra_params)
 
-            # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks
+            # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks / macros
             if (step_idx + 1) % 3 == 0:
                 k = 1 if n_active == 1 else int(rng.choice((1, 1, 2)))
             else:
-                frac = float(rng.uniform(0.30, 0.50))
+                frac = float(rng.uniform(0.25, 0.45))
                 k = max(1, min(n_active, int(round(frac * n_active))))
 
             chosen_indices = rng.choice(n_active, size=k, replace=False)
@@ -625,23 +712,34 @@ def refine_preset_audio(
                 spec = active_specs[int(idx)]
                 lo, hi = spec.value_range
                 span = hi - lo
-                cur_val = float(np.clip(best_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+                if spec.name in schema_param_names:
+                    cur_val = float(np.clip(best_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+                else:
+                    cur_val = float(np.clip(best_extra_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
                 delta = float(rng.normal(0.0, sigma * span))
                 new_val = float(np.clip(cur_val + delta, lo, hi))
                 if abs(new_val - cur_val) < 1e-9 and abs(delta) >= 1e-9:
                     new_val = float(np.clip(cur_val - delta, lo, hi))
-                trial_params[spec.name] = new_val
+                if spec.name in schema_param_names:
+                    trial_params[spec.name] = new_val
+                else:
+                    trial_extra[spec.name] = new_val
 
             host.set_schema_params(config, trial_params)
+            for ex_name, ex_val in trial_extra.items():
+                host.set_param(extra_spec_by_name[ex_name], ex_val)
+
             trial_loss, trial_valid, trial_audio, trial_rms = _evaluate_current_state(
                 host=host,
                 config=config,
                 scorer=scorer,
                 min_rms=min_rms,
+                midi_note=render_midi_note,
             )
 
             if trial_valid and trial_rms >= min_rms and trial_loss < best_loss:
                 best_params = trial_params
+                best_extra_params = trial_extra
                 best_loss = trial_loss
                 best_valid = True
                 best_audio = trial_audio
@@ -660,8 +758,10 @@ def refine_preset_audio(
         if pbar is not None:
             pbar.close()
 
-        # Restore host state to the best accepted parameters
+        # Restore host state to the best accepted schema + extra parameters
         host.set_schema_params(config, best_params)
+        for ex_name, ex_val in best_extra_params.items():
+            host.set_param(extra_spec_by_name[ex_name], ex_val)
 
     final_loss = float(best_loss)
     improvement_pct = 100.0 * (initial_loss - final_loss) / max(initial_loss, 1e-8)
@@ -675,4 +775,6 @@ def refine_preset_audio(
         steps_run=steps_run,
         accepted_steps=accepted_steps,
         best_audio=best_audio,
+        extra_params=best_extra_params,
+        render_midi_note=render_midi_note,
     )

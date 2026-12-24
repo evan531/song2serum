@@ -192,7 +192,7 @@ class BassOneShotNormalizer:
         contract: AudioContract | None = None,
         pitch_backend: PitchBackend = "auto",
         pitch_shift_mode: PitchShiftMode = "resample",
-        min_pitch_confidence: float = 0.70,
+        min_pitch_confidence: float = 0.55,
         min_bass_hz: float = 27.5,  # A0
         max_bass_hz: float = 261.63,  # C4
         min_note_sec: float = 0.2,
@@ -253,27 +253,30 @@ class BassOneShotNormalizer:
             end_idx = min(len(mono), start_idx + max(1, int(round(dur * sr))))
             sliced_raw = mono[start_idx:end_idx]
             if self.pitch_shift_mode == "none":
+                # Still run fast autocorr (~20ms) so Stage 4 can play the exact detected MIDI note
+                est = self._detect_with_autocorr(sliced_raw, sr)
                 note = _DetectedNote(
                     start_sec=start_idx / float(sr),
                     end_sec=end_idx / float(sr),
-                    midi_pitch=float(self.contract.target_midi_note),
-                    confidence=0.0,
-                    backend="manual",
+                    midi_pitch=est.midi_pitch,
+                    confidence=est.confidence,
+                    backend="manual+autocorr",
                 )
             else:
                 note = self._detect_best_note(sliced_raw, sr)
         elif self.pitch_shift_mode == "none":
             # When pitch shifting is disabled (e.g. FM/riddim/dubstep growls with pitch movement),
-            # slice the cleanest full 2.0s window snapped to a loud bass onset instead of letting
-            # a flat-pitch tracker chop the note into a tiny fragment.
+            # slice one clean loud bass hit via low-bass onset detection, and estimate its pitch
+            # via fast autocorr so Stage 4 refinement/preview can match the exact note.
             start_idx, end_idx = self._find_best_onset_window(mono, sr)
             sliced_raw = mono[start_idx:end_idx]
+            est = self._detect_with_autocorr(sliced_raw, sr)
             note = _DetectedNote(
                 start_sec=start_idx / float(sr),
                 end_sec=end_idx / float(sr),
-                midi_pitch=float(self.contract.target_midi_note),
-                confidence=0.0,
-                backend="onset_energy",
+                midi_pitch=est.midi_pitch,
+                confidence=est.confidence,
+                backend="onset_energy+autocorr",
             )
         else:
             note = self._detect_best_note(mono, sr)

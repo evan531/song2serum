@@ -555,6 +555,19 @@ class InverseSynthPipeline:
 
         if self.enable_synth_export:
             host = self._get_synth_host()
+
+            # Match Serum 2's playback MIDI note to `one_shot.audio`:
+            # - If Stage 2 pitch-shifted `one_shot.audio` to C2, play C2 (target_midi_note).
+            # - If Stage 2 left original pitch intact (`pitch_shift_semitones == 0`), play the
+            #   detected MIDI note directly so harmonics align with zero resampling artifacts.
+            render_midi_note = self.config.audio_contract.target_midi_note
+            shift_st = float(one_shot.metadata.get("pitch_shift_semitones") or 0.0)
+            det_midi = one_shot.metadata.get("detected_midi")
+            det_conf = float(one_shot.metadata.get("pitch_confidence") or 0.0)
+            if abs(shift_st) < 1e-3 and det_midi is not None and det_conf >= 0.45:
+                render_midi_note = int(np.clip(round(float(det_midi)), 24, 60))
+            export_metadata["render_midi_note"] = render_midi_note
+
             if self.refine_steps > 0:
                 from src.synth.refine import refine_preset_audio
 
@@ -570,6 +583,7 @@ class InverseSynthPipeline:
                     neural_params=predicted_params or None,
                     blend=self.retrieval_blend,
                     steps=self.refine_steps,
+                    render_midi_note=render_midi_note,
                 )
                 final_params = ref_res.best_params
                 best_preset = (
@@ -578,8 +592,6 @@ class InverseSynthPipeline:
                     else None
                 )
                 if best_preset is not None:
-                    if best_preset.exists():
-                        host.load_preset(best_preset)
                     applied_base_preset = str(best_preset)
                     export_metadata["applied_base_preset"] = applied_base_preset
                 refinement_metadata = {
@@ -588,9 +600,13 @@ class InverseSynthPipeline:
                     "improvement_pct": round(float(ref_res.improvement_pct), 2),
                     "steps_run": int(ref_res.steps_run),
                     "accepted_steps": int(ref_res.accepted_steps),
+                    "render_midi_note": render_midi_note,
                     "selected_preset": (
                         str(best_preset) if best_preset is not None else None
                     ),
+                    "extra_params": {
+                        k: round(float(v), 6) for k, v in ref_res.extra_params.items()
+                    },
                 }
                 export_metadata["refinement"] = refinement_metadata
             elif matches and matches[0].preset_path.exists():
@@ -620,6 +636,7 @@ class InverseSynthPipeline:
             if render_preview:
                 preview_audio = host.render_note(
                     contract=self.config.audio_contract,
+                    midi_note=render_midi_note,
                     normalize=True,
                 )
                 preview_wav_path = out_path.with_name(f"{out_path.stem}_preview.wav")
@@ -643,6 +660,7 @@ class InverseSynthPipeline:
                             host.set_schema_params(self.config, alt_params)
                         alt_audio = host.render_note(
                             contract=self.config.audio_contract,
+                            midi_note=render_midi_note,
                             normalize=True,
                         )
                         alt_wav = out_path.with_name(
