@@ -259,16 +259,23 @@ class BassOneShotNormalizer:
             order = [self.pitch_backend]
 
         last_err: Exception | None = None
+        fallback_note: _DetectedNote | None = None
         for backend in order:
             try:
                 if backend == "basic-pitch":
-                    return self._detect_with_basic_pitch(mono, sr)
-                if backend == "crepe":
-                    return self._detect_with_crepe(mono, sr)
-                if backend == "pyin":
-                    return self._detect_with_pyin(mono, sr)
-                if backend == "autocorr":
-                    return self._detect_with_autocorr(mono, sr)
+                    note = self._detect_with_basic_pitch(mono, sr)
+                elif backend == "crepe":
+                    note = self._detect_with_crepe(mono, sr)
+                elif backend == "pyin":
+                    note = self._detect_with_pyin(mono, sr)
+                elif backend == "autocorr":
+                    note = self._detect_with_autocorr(mono, sr)
+                else:
+                    continue
+
+                if note.confidence > 0.0 or self.pitch_backend != "auto":
+                    return note
+                fallback_note = note
             except ImportError as exc:
                 last_err = exc
                 if self.pitch_backend != "auto":
@@ -280,6 +287,8 @@ class BassOneShotNormalizer:
                     raise
                 continue
 
+        if fallback_note is not None:
+            return fallback_note
         raise RuntimeError(f"All pitch detection backends failed: {last_err}")
 
     def _detect_with_basic_pitch(self, mono: np.ndarray, sr: int) -> _DetectedNote:
@@ -425,10 +434,22 @@ class BassOneShotNormalizer:
         valid = (f0 >= self.min_bass_hz) & (f0 <= self.max_bass_hz) & (conf >= 0.35)
 
         if not np.any(valid):
-            # Fallback: return first 2 seconds with target pitch (0 semitone shift)
+            # Fallback: pick the loudest 2.0s window in the clip (instead of blindly [0, 2s])
+            win_samples = min(len(mono), self.contract.num_samples)
+            step = max(1, int(0.1 * sr))
+            best_start = 0
+            best_rms = -1.0
+            for s_idx in range(0, max(1, len(mono) - win_samples + 1), step):
+                seg = mono[s_idx : s_idx + win_samples]
+                rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+                if rms > best_rms:
+                    best_rms = rms
+                    best_start = s_idx
+            start_sec = best_start / float(sr)
+            end_sec = min(len(mono) / float(sr), start_sec + self.contract.duration_sec)
             return _DetectedNote(
-                start_sec=0.0,
-                end_sec=min(len(mono) / float(sr), self.contract.duration_sec),
+                start_sec=start_sec,
+                end_sec=end_sec,
                 midi_pitch=float(self.contract.target_midi_note),
                 confidence=0.0,
                 backend=backend,

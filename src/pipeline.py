@@ -299,7 +299,7 @@ class InverseSynthPipeline:
         if self._extractor is not None:
             return self._extractor
 
-        if target == "bass":
+        if target in ("bass", "bass_full"):
             self._extractor = DemucsBassExtractor(device=self.device)
             return self._extractor
 

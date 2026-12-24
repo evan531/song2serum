@@ -87,10 +87,16 @@ class DemucsBassExtractor(StemExtractor):
         model = self._load_model()
 
         sources: list[str] = list(model.sources)
-        if target not in sources:
+        is_bass_full = target == "bass_full"
+        if is_bass_full:
+            if "bass" not in sources or "other" not in sources:
+                raise ValueError(
+                    f"Target 'bass_full' requires 'bass' and 'other' stems; got {sources}"
+                )
+        elif target not in sources:
             raise ValueError(
                 f"Target '{target}' not supported by Demucs model '{self.model_name}'. "
-                f"Available stems: {sources}"
+                f"Available stems: {sources + ['bass_full']}"
             )
 
         wav_np, sr = load_audio_file(path)
@@ -129,8 +135,18 @@ class DemucsBassExtractor(StemExtractor):
                 progress=False,
             )
 
-        stem_idx = sources.index(target)
-        stem_audio = estimates[0, stem_idx].detach().cpu().numpy().astype(np.float32)
+        if is_bass_full:
+            from scipy.signal import butter, sosfiltfilt
+
+            bass_audio = estimates[0, sources.index("bass")].detach().cpu().numpy().astype(np.float32)
+            other_audio = estimates[0, sources.index("other")].detach().cpu().numpy().astype(np.float32)
+            # Keep mid/high synth harmonics (>220 Hz) from `other` alongside the sub/low `bass` stem
+            sos = butter(4, 220.0 / (0.5 * sr), btype="high", output="sos")
+            other_hp = sosfiltfilt(sos, other_audio, axis=-1).astype(np.float32)
+            stem_audio = (bass_audio + other_hp).astype(np.float32)
+        else:
+            stem_idx = sources.index(target)
+            stem_audio = estimates[0, stem_idx].detach().cpu().numpy().astype(np.float32)
 
         return ExtractionResult(
             audio=stem_audio,
