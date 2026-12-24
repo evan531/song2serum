@@ -527,6 +527,81 @@ def test_stage2_manual_slicing_and_pitch_shift_modes() -> None:
     assert str(shot_noise.metadata["pitch_shift_skipped"]).startswith("low_confidence")
 
 
+def test_clap_embedder_and_pure_clap_pipeline(tmp_path: Path) -> None:
+    from src.model.clap_encoder import ClapAudioEmbedder
+
+    class FakeProcessor:
+        def __call__(self, audios, sampling_rate, return_tensors):
+            assert sampling_rate == 48000
+            arr = np.stack([np.asarray(a, dtype=np.float32) for a in audios], axis=0)
+            return {"input_features": torch.from_numpy(arr)}
+
+    class FakeClapModel:
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+        def get_audio_features(self, input_features):
+            # Deterministic 512-dim feature derived from waveform energy
+            b = input_features.shape[0]
+            out = torch.zeros((b, 512), dtype=torch.float32)
+            out[:, 0] = 1.0
+            out[:, 1] = input_features.abs().mean(dim=-1)
+            return out
+
+    embedder = ClapAudioEmbedder(device="cpu")
+    embedder._processor = FakeProcessor()
+    embedder._model = FakeClapModel()
+
+    wav = np.sin(2.0 * np.pi * 65.41 * np.linspace(0, 2.0, 88200, endpoint=False)).astype(
+        np.float32
+    )
+    emb = embedder.encode([wav], sample_rate=44100)
+    assert emb.shape == (1, 512)
+    assert emb.dtype == np.float32
+    assert float(np.linalg.norm(emb[0])) == pytest.approx(1.0, abs=1e-5)
+
+    # Pure CLAP preset index (checkpoint_path=None, blend=0.0)
+    p0 = tmp_path / "Bass_A.SerumPreset"
+    p1 = tmp_path / "Bass_B.SerumPreset"
+    p0.write_bytes(b"a")
+    p1.write_bytes(b"b")
+    idx_embs = np.stack([emb[0], -emb[0]], axis=0).astype(np.float32)
+    idx_path = tmp_path / "clap_index.npz"
+    PresetIndex(
+        preset_paths=[str(p0), str(p1)],
+        embeddings=idx_embs,
+        metadata={"embedder": "clap", "clap_model_id": "laion/larger_clap_music"},
+    ).save(idx_path)
+
+    class DummyExtractor(StemExtractor):
+        def extract(self, audio_path: Path | str, target: str = "bass") -> ExtractionResult:
+            return ExtractionResult(
+                audio=wav, sample_rate=44100, target=target, source_path=Path(audio_path)
+            )
+
+    in_wav = tmp_path / "in.wav"
+    in_wav.write_bytes(_fake_encode_flac(wav, 44100))
+    out_preset = tmp_path / "out" / "match.SerumPreset"
+
+    pipe = InverseSynthPipeline(
+        checkpoint_path=None,
+        extractor=DummyExtractor(),
+        normalizer=BassOneShotNormalizer(pitch_shift_mode="none"),
+        enable_synth_export=False,
+        preset_index_path=idx_path,
+        retrieval_blend=0.0,
+        device="cpu",
+    )
+    pipe._clap_embedder = embedder
+    res = pipe.run(in_wav, out_preset, render_preview=False)
+    assert res.retrieved_presets[0]["preset_path"] == str(p0)
+    assert res.retrieved_presets[0]["score"] == pytest.approx(1.0, abs=1e-4)
+
+
+
 
 
 

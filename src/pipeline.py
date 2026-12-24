@@ -38,6 +38,7 @@ from src.config import (
 )
 from src.extractors.base import StemExtractor
 from src.extractors.demucs_bass import DemucsBassExtractor, load_audio_file
+from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import SerumHost, SynthBackend
 from src.synth.preset_index import PresetIndex, PresetMatch
 
@@ -208,6 +209,7 @@ class InverseSynthPipeline:
         preset_index_path: Path | str | None = None,
         retrieval_blend: float = 0.5,
         retrieval_top_k: int = 3,
+        clap_embedder: ClapAudioEmbedder | None = None,
     ) -> None:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
@@ -224,9 +226,21 @@ class InverseSynthPipeline:
             if self.preset_index_path is not None
             else None
         )
+        self._preset_index_embedder: str | None = (
+            str(self.preset_index.metadata.get("embedder", "synth"))
+            if self.preset_index is not None
+            else None
+        )
+        self._clap_embedder: ClapAudioEmbedder | None = clap_embedder
+
+        pure_clap_retrieval = (
+            self.preset_index is not None
+            and self._preset_index_embedder == "clap"
+            and self.retrieval_blend == 0.0
+        )
 
         self.config: SynthConfig
-        self.model: Any
+        self.model: Any | None
 
         if model is not None:
             self.model = model
@@ -238,15 +252,29 @@ class InverseSynthPipeline:
                 self.config = model.config
             else:
                 self.config = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
-        else:
-            if self.checkpoint_path is None:
-                raise ValueError(
-                    "Either `checkpoint_path` or a pre-built `model` must be provided."
-                )
+        elif self.checkpoint_path is not None:
             self.model, self.config = self._load_checkpoint(
                 checkpoint_path=self.checkpoint_path,
                 explicit_config=config,
                 explicit_config_path=Path(config_path) if config_path is not None else None,
+            )
+        elif pure_clap_retrieval:
+            self.model = None
+            if config is not None:
+                self.config = config
+            elif config_path is not None:
+                self.config = SynthConfig.from_json(config_path)
+            else:
+                self.config = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+        else:
+            if self.preset_index is not None and self._preset_index_embedder == "clap":
+                raise ValueError(
+                    "Either `checkpoint_path` or a pre-built `model` must be provided when "
+                    "`retrieval_blend > 0.0` (pass `retrieval_blend=0.0` for pure CLAP preset "
+                    "retrieval without a synth checkpoint)."
+                )
+            raise ValueError(
+                "Either `checkpoint_path` or a pre-built `model` must be provided."
             )
 
         self._extractor: StemExtractor | None = extractor
@@ -256,6 +284,19 @@ class InverseSynthPipeline:
             pitch_shift_mode=pitch_shift_mode,
         )
         self._synth_host: SerumHost | None = synth_host
+
+    def _get_clap_embedder(self) -> ClapAudioEmbedder:
+        if self._clap_embedder is None:
+            model_id = (
+                str(self.preset_index.metadata.get("clap_model_id", DEFAULT_CLAP_MODEL_ID))
+                if self.preset_index is not None
+                else DEFAULT_CLAP_MODEL_ID
+            )
+            self._clap_embedder = ClapAudioEmbedder(
+                model_id=model_id,
+                device=self.device,
+            )
+        return self._clap_embedder
 
     def _load_checkpoint(
         self,
@@ -295,8 +336,16 @@ class InverseSynthPipeline:
         alpha = float(np.clip(blend, 0.0, 1.0))
         blended: dict[str, float] = {}
         for spec in self.config.parameters:
-            pred_val = float(np.clip(predicted_params[spec.name], 0.0, 1.0))
-            base_val = float(np.clip(base_params.get(spec.name, pred_val), 0.0, 1.0))
+            has_pred = spec.name in predicted_params
+            has_base = spec.name in base_params
+            if not has_pred and not has_base:
+                continue
+            base_val = float(
+                np.clip(base_params[spec.name] if has_base else predicted_params[spec.name], 0.0, 1.0)
+            )
+            pred_val = float(
+                np.clip(predicted_params[spec.name] if has_pred else base_val, 0.0, 1.0)
+            )
             if spec.type == "continuous":
                 lo, hi = spec.value_range
                 val = (1.0 - alpha) * base_val + alpha * pred_val
@@ -384,34 +433,48 @@ class InverseSynthPipeline:
         )
 
         # Stage 3: Neural Inverse Synth Inference (+ optional Preset Retrieval)
-        audio_tensor = (
-            torch.from_numpy(np.asarray(one_shot.audio, dtype=np.float32))
-            .unsqueeze(0)
-            .to(self.device)
+        embedding: np.ndarray | torch.Tensor | None = None
+        predicted_params: dict[str, float] = {}
+        index_embedder = (
+            str(self.preset_index.metadata.get("embedder", "synth"))
+            if self.preset_index is not None
+            else None
         )
-        embedding: torch.Tensor | None = None
-        with torch.no_grad():
-            if self.preset_index is not None:
-                out = self.model(audio_tensor)
-                if isinstance(out, dict) and "embedding" in out:
-                    embedding = out["embedding"][0]
-                elif hasattr(self.model, "encoder"):
-                    embedding = self.model.encoder(audio_tensor)[0]
 
-                if (
-                    isinstance(out, dict)
-                    and "continuous" in out
-                    and "categorical" in out
-                ):
-                    raw_pred = self._decode_model_output(out)
+        if self.preset_index is not None and index_embedder == "clap":
+            clap_embedder = self._get_clap_embedder()
+            embedding = clap_embedder.encode(
+                [one_shot.audio], sample_rate=one_shot.sample_rate
+            )[0]
+
+        if self.model is not None:
+            audio_tensor = (
+                torch.from_numpy(np.asarray(one_shot.audio, dtype=np.float32))
+                .unsqueeze(0)
+                .to(self.device)
+            )
+            with torch.no_grad():
+                if self.preset_index is not None and index_embedder != "clap":
+                    out = self.model(audio_tensor)
+                    if isinstance(out, dict) and "embedding" in out:
+                        embedding = out["embedding"][0]
+                    elif hasattr(self.model, "encoder"):
+                        embedding = self.model.encoder(audio_tensor)[0]
+
+                    if (
+                        isinstance(out, dict)
+                        and "continuous" in out
+                        and "categorical" in out
+                    ):
+                        raw_pred = self._decode_model_output(out)
+                    else:
+                        raw_pred = self.model.predict_params(audio_tensor)
                 else:
                     raw_pred = self.model.predict_params(audio_tensor)
-            else:
-                raw_pred = self.model.predict_params(audio_tensor)
 
-        predicted_params: dict[str, float] = {
-            str(k): float(np.clip(float(v), 0.0, 1.0)) for k, v in raw_pred.items()
-        }
+            predicted_params = {
+                str(k): float(np.clip(float(v), 0.0, 1.0)) for k, v in raw_pred.items()
+            }
 
         matches: list[PresetMatch] = []
         retrieved_presets: list[dict[str, Any]] = []
@@ -462,6 +525,11 @@ class InverseSynthPipeline:
         if self.preset_index is not None:
             export_metadata["retrieved_presets"] = retrieved_presets
             export_metadata["retrieval_blend"] = self.retrieval_blend
+            export_metadata["retrieval_embedder"] = index_embedder
+            if index_embedder == "clap":
+                export_metadata["clap_model_id"] = str(
+                    self.preset_index.metadata.get("clap_model_id", DEFAULT_CLAP_MODEL_ID)
+                )
 
         if self.enable_synth_export:
             host = self._get_synth_host()
@@ -469,11 +537,14 @@ class InverseSynthPipeline:
                 top_match = matches[0]
                 if host.load_preset(top_match.preset_path):
                     base_params = host.get_schema_params(self.config)
-                    final_params = self._blend_params(
-                        base_params=base_params,
-                        predicted_params=predicted_params,
-                        blend=self.retrieval_blend,
-                    )
+                    if predicted_params and self.retrieval_blend > 0.0:
+                        final_params = self._blend_params(
+                            base_params=base_params,
+                            predicted_params=predicted_params,
+                            blend=self.retrieval_blend,
+                        )
+                    else:
+                        final_params = base_params
                     applied_base_preset = str(top_match.preset_path)
                     export_metadata["applied_base_preset"] = applied_base_preset
 
@@ -538,8 +609,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        required=True,
-        help="Path to trained InverseSynthModel `.pt` checkpoint.",
+        default=None,
+        help=(
+            "Path to trained InverseSynthModel `.pt` checkpoint "
+            "(optional when using a CLAP `--preset-index` with `--blend 0.0`)."
+        ),
     )
     parser.add_argument(
         "--output",
@@ -640,6 +714,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of top matching presets to retrieve from the preset index (default: 3).",
     )
     args = parser.parse_args(argv)
+
+    if args.checkpoint is None and args.preset_index is None:
+        parser.error(
+            "--checkpoint is required unless using a CLAP --preset-index with --blend 0.0."
+        )
 
     shift_mode: PitchShiftMode = "none" if args.no_pitch_shift else args.pitch_shift_mode
     pipeline = InverseSynthPipeline(

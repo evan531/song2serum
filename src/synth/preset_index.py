@@ -1,12 +1,14 @@
 """Preset embedding index for audio-similarity preset retrieval + knob refinement.
 
 Renders seed `.SerumPreset` / `.fxp` presets through `SerumHost`, encodes each
-2.0s C2 one-shot through `InverseSynthModel.encoder`, L2-normalizes the latent
+2.0s C2 one-shot through either `InverseSynthModel.encoder` (`--embedder synth`)
+or a pretrained LAION-CLAP audio encoder (`--embedder clap`), L2-normalizes the
 embeddings, and stores them in a pickle-free `.npz` index for fast cosine
 similarity lookup at inference time.
 
 CLI usage:
     python -m src.synth.preset_index --checkpoint checkpoints/best.pt --output data/preset_index.npz
+    python -m src.synth.preset_index --embedder clap --workers 6 --output data/preset_index_clap.npz
 """
 
 from __future__ import annotations
@@ -18,14 +20,17 @@ import multiprocessing
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
 
 from src.audio.normalize import peak_normalize
-from src.config import DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
+from src.config import AudioContract, DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
+from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import SerumHost, SynthBackend, discover_presets
+
+EmbedderType = Literal["synth", "clap"]
 
 
 @dataclass(frozen=True)
@@ -165,16 +170,111 @@ def _encode_batch(
     return [embs[i] for i in range(embs.shape[0])]
 
 
+def _contract_to_dict(contract: AudioContract) -> dict[str, Any]:
+    return {
+        "sample_rate": contract.sample_rate,
+        "duration_sec": contract.duration_sec,
+        "channels": contract.channels,
+        "target_midi_note": contract.target_midi_note,
+        "target_note_name": contract.target_note_name,
+        "note_duration_sec": contract.note_duration_sec,
+        "midi_velocity": contract.midi_velocity,
+    }
+
+
+def _contract_from_dict(raw: dict[str, Any]) -> AudioContract:
+    return AudioContract(
+        sample_rate=int(raw["sample_rate"]),
+        duration_sec=float(raw["duration_sec"]),
+        channels=int(raw["channels"]),
+        target_midi_note=int(raw["target_midi_note"]),
+        target_note_name=str(raw["target_note_name"]),
+        note_duration_sec=float(raw["note_duration_sec"]),
+        midi_velocity=int(raw["midi_velocity"]),
+    )
+
+
 def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
     """Top-level Windows spawn-safe worker for parallel preset rendering & encoding."""
-    from src.pipeline import load_inverse_synth_checkpoint
-
     # Prevent PyTorch OpenMP thread oversubscription across parallel VST workers
     torch.set_num_threads(1)
 
     worker_id = int(payload["worker_id"])
+    # Stagger Serum 2 worker startup so parallel VST3 loads don't spike CPU/RAM simultaneously
+    if worker_id > 0:
+        time.sleep(worker_id * 0.4)
+
+    embedder = str(payload.get("embedder", "synth"))
     preset_paths = [Path(p) for p in payload["preset_paths"]]
     min_rms = float(payload["min_rms"])
+
+    if embedder == "clap":
+        contract = _contract_from_dict(payload["audio_contract"])
+        host = SerumHost(
+            vst_path=Path(payload["vst_path"]),
+            sample_rate=contract.sample_rate,
+            backend=payload["backend"],
+            plugin_name=payload["plugin_name"],
+        )
+
+        indexed_paths: list[str] = []
+        pcm_list: list[np.ndarray] = []
+        skipped_load = 0
+        skipped_invalid = 0
+        skipped_silent = 0
+
+        t0 = time.perf_counter()
+        for idx, preset_path in enumerate(preset_paths, start=1):
+            try:
+                loaded_ok = host.load_preset(preset_path)
+            except Exception:
+                loaded_ok = False
+            if not loaded_ok:
+                skipped_load += 1
+                continue
+
+            audio = host.render_note(contract=contract, normalize=False)
+            if not np.all(np.isfinite(audio)):
+                skipped_invalid += 1
+                continue
+
+            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+            if rms < min_rms:
+                skipped_silent += 1
+                continue
+
+            audio, _ = peak_normalize(audio, target_peak=0.99)
+            pcm = np.clip(np.round(audio * 32767.0), -32768, 32767).astype(np.int16)
+            indexed_paths.append(str(preset_path))
+            pcm_list.append(pcm)
+
+            if idx % 50 == 0:
+                elapsed = time.perf_counter() - t0
+                rate = idx / max(elapsed, 1e-6)
+                print(
+                    f"  [Worker {worker_id:02d}] {idx}/{len(preset_paths)} presets "
+                    f"({rate:.1f}/s)",
+                    flush=True,
+                )
+
+        elapsed = time.perf_counter() - t0
+        pcm_arr = (
+            np.stack(pcm_list, axis=0).astype(np.int16)
+            if pcm_list
+            else np.empty((0, contract.num_samples), dtype=np.int16)
+        )
+        return {
+            "worker_id": worker_id,
+            "indexed_paths": indexed_paths,
+            "pcm_audio": pcm_arr,
+            "skipped_load": skipped_load,
+            "skipped_invalid": skipped_invalid,
+            "skipped_silent": skipped_silent,
+            "elapsed_sec": elapsed,
+        }
+
+    from src.pipeline import load_inverse_synth_checkpoint
+
     batch_size = int(payload["encode_batch_size"])
     device = str(payload["device"])
 
@@ -192,7 +292,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         plugin_name=payload["plugin_name"],
     )
 
-    indexed_paths: list[str] = []
+    indexed_paths = []
     embeddings_list: list[np.ndarray] = []
     pending_paths: list[str] = []
     pending_audios: list[np.ndarray] = []
@@ -261,8 +361,8 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_preset_index(
-    checkpoint_path: Path | str,
-    output_path: Path | str,
+    checkpoint_path: Path | str | None = None,
+    output_path: Path | str = Path("data/preset_index.npz"),
     presets_dir: Path | str | None = None,
     config_path: Path | str | None = None,
     vst_path: Path | str | None = None,
@@ -277,32 +377,58 @@ def build_preset_index(
     host: SerumHost | None = None,
     model: Any | None = None,
     config: SynthConfig | None = None,
+    embedder: EmbedderType = "synth",
+    clap_model_id: str = DEFAULT_CLAP_MODEL_ID,
+    clap_embedder: ClapAudioEmbedder | None = None,
 ) -> PresetIndex:
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
-    from src.pipeline import load_inverse_synth_checkpoint
+    if embedder not in ("synth", "clap"):
+        raise ValueError(f"Unsupported embedder '{embedder}'. Expected 'synth' or 'clap'.")
 
     t_start = time.perf_counter()
     env = EnvSettings.from_env()
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
-    if model is None:
-        loaded_model, cfg = load_inverse_synth_checkpoint(
-            checkpoint_path=Path(checkpoint_path),
-            device=resolved_device,
-            explicit_config=config,
-            explicit_config_path=Path(config_path) if config_path is not None else None,
-        )
+    loaded_model: Any | None = None
+    active_clap: ClapAudioEmbedder | None = None
+
+    if embedder == "synth":
+        from src.pipeline import load_inverse_synth_checkpoint
+
+        if model is None:
+            if checkpoint_path is None:
+                raise ValueError(
+                    "`checkpoint_path` is required when `embedder='synth'` "
+                    "(unless a pre-built `model` is provided)."
+                )
+            loaded_model, cfg = load_inverse_synth_checkpoint(
+                checkpoint_path=Path(checkpoint_path),
+                device=resolved_device,
+                explicit_config=config,
+                explicit_config_path=Path(config_path) if config_path is not None else None,
+            )
+        else:
+            loaded_model = model
+            if config is not None:
+                cfg = config
+            elif config_path is not None:
+                cfg = SynthConfig.from_json(config_path)
+            elif hasattr(model, "config") and isinstance(model.config, SynthConfig):
+                cfg = model.config
+            else:
+                cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+            loaded_model.eval()
     else:
-        loaded_model = model
         if config is not None:
             cfg = config
         elif config_path is not None:
             cfg = SynthConfig.from_json(config_path)
-        elif hasattr(model, "config") and isinstance(model.config, SynthConfig):
-            cfg = model.config
         else:
             cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
-        loaded_model.eval()
+        active_clap = clap_embedder or ClapAudioEmbedder(
+            model_id=clap_model_id,
+            device=resolved_device,
+        )
 
     resolved_presets_dir = Path(presets_dir) if presets_dir is not None else env.presets_dir
     keywords = cfg.preset_filter_keywords if use_keyword_filter else None
@@ -330,15 +456,86 @@ def build_preset_index(
         )
 
     indexed_paths: list[str] = []
-    embeddings_list: list[np.ndarray] = []
     skipped_invalid = 0
     skipped_silent = 0
+    batch_sz = max(1, int(encode_batch_size))
 
     resolved_vst = Path(vst_path) if vst_path is not None else env.serum_vst_path
     resolved_plugin_name = plugin_name if plugin_name is not None else env.serum_plugin_name
 
-    # Parallel path when workers > 1 and no pre-constructed host/model was injected
-    if workers > 1 and host is None and model is None and len(presets) >= 2:
+    # Parallel path for CLAP: workers only run SerumHost (returning int16 PCM) and the
+    # main process loads ONE ClapAudioEmbedder and batch-encodes all clips on GPU/CPU.
+    if embedder == "clap" and workers > 1 and host is None and len(presets) >= 2:
+        num_workers = max(1, min(int(workers), len(presets)))
+        print(
+            f"Rendering {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"(CLAP encoding in main process on '{resolved_device}')..."
+        )
+        ctx = multiprocessing.get_context("spawn")
+        per_worker_results: list[dict[str, Any]] = []
+        contract_dict = _contract_to_dict(cfg.audio_contract)
+        with ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx) as pool:
+            futures = []
+            for w_idx in range(num_workers):
+                slice_paths = presets[w_idx::num_workers]
+                payload = {
+                    "embedder": "clap",
+                    "worker_id": w_idx,
+                    "preset_paths": [str(p) for p in slice_paths],
+                    "audio_contract": contract_dict,
+                    "vst_path": str(resolved_vst),
+                    "plugin_name": resolved_plugin_name,
+                    "backend": backend,
+                    "min_rms": min_rms,
+                }
+                futures.append(pool.submit(_index_worker_entry, payload))
+
+            for fut in as_completed(futures):
+                res = fut.result()
+                per_worker_results.append(res)
+                rate = len(res["indexed_paths"]) / max(res["elapsed_sec"], 1e-6)
+                print(
+                    f"  Worker {res['worker_id']:02d} rendered: {len(res['indexed_paths'])} clips "
+                    f"in {res['elapsed_sec']:.1f}s ({rate:.1f}/s)"
+                )
+
+        per_worker_results.sort(key=lambda r: r["worker_id"])
+        pcm_chunks: list[np.ndarray] = []
+        for res in per_worker_results:
+            skipped_load += int(res["skipped_load"])
+            skipped_invalid += int(res["skipped_invalid"])
+            skipped_silent += int(res["skipped_silent"])
+            if res["indexed_paths"]:
+                indexed_paths.extend(res["indexed_paths"])
+                pcm_chunks.append(res["pcm_audio"])
+
+        if pcm_chunks:
+            all_pcm = np.concatenate(pcm_chunks, axis=0)
+            t_enc = time.perf_counter()
+            print(
+                f"Encoding {all_pcm.shape[0]} clips with CLAP ('{clap_model_id}') "
+                f"on '{resolved_device}' (batch_size={batch_sz})..."
+            )
+            assert active_clap is not None
+            emb_batches: list[np.ndarray] = []
+            for start in range(0, all_pcm.shape[0], batch_sz):
+                batch_audio = all_pcm[start : start + batch_sz].astype(np.float32) / 32767.0
+                emb_batches.append(
+                    active_clap.encode(
+                        batch_audio, sample_rate=cfg.audio_contract.sample_rate
+                    )
+                )
+            embeddings_arr = np.concatenate(emb_batches, axis=0).astype(np.float32)
+            enc_elapsed = time.perf_counter() - t_enc
+            print(
+                f"CLAP encoded {embeddings_arr.shape[0]} clips (dim={embeddings_arr.shape[1]}) "
+                f"in {enc_elapsed:.1f}s ({embeddings_arr.shape[0] / max(enc_elapsed, 1e-6):.1f}/s)"
+            )
+        else:
+            embeddings_arr = np.empty((0, 0), dtype=np.float32)
+
+    # Parallel path for synth encoder when workers > 1 and no pre-constructed host/model was injected
+    elif embedder == "synth" and workers > 1 and host is None and model is None and len(presets) >= 2:
         num_workers = max(1, min(int(workers), len(presets)))
         worker_device = "cpu" if device is None else device
         print(
@@ -346,13 +543,14 @@ def build_preset_index(
             f"(encoder device='{worker_device}')..."
         )
         ctx = multiprocessing.get_context("spawn")
-        per_worker_results: list[dict[str, Any]] = []
+        per_worker_results = []
         with ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx) as pool:
             futures = []
             for w_idx in range(num_workers):
                 # Round-robin slice balances heavy/light presets across workers
                 slice_paths = presets[w_idx::num_workers]
                 payload = {
+                    "embedder": "synth",
                     "worker_id": w_idx,
                     "preset_paths": [str(p) for p in slice_paths],
                     "checkpoint_path": str(checkpoint_path),
@@ -361,7 +559,7 @@ def build_preset_index(
                     "plugin_name": resolved_plugin_name,
                     "backend": backend,
                     "min_rms": min_rms,
-                    "encode_batch_size": max(1, int(encode_batch_size)),
+                    "encode_batch_size": batch_sz,
                     "device": worker_device,
                 }
                 futures.append(pool.submit(_index_worker_entry, payload))
@@ -376,17 +574,18 @@ def build_preset_index(
                 )
 
         per_worker_results.sort(key=lambda r: r["worker_id"])
+        embeddings_chunks: list[np.ndarray] = []
         for res in per_worker_results:
             skipped_load += int(res["skipped_load"])
             skipped_invalid += int(res["skipped_invalid"])
             skipped_silent += int(res["skipped_silent"])
             if res["indexed_paths"]:
                 indexed_paths.extend(res["indexed_paths"])
-                embeddings_list.append(res["embeddings"])
+                embeddings_chunks.append(res["embeddings"])
 
         embeddings_arr = (
-            np.concatenate(embeddings_list, axis=0).astype(np.float32)
-            if embeddings_list
+            np.concatenate(embeddings_chunks, axis=0).astype(np.float32)
+            if embeddings_chunks
             else np.empty((0, 0), dtype=np.float32)
         )
     else:
@@ -405,9 +604,19 @@ def build_preset_index(
         except ImportError:
             iterator = presets
 
+        def _encode_pending(audios: list[np.ndarray]) -> np.ndarray:
+            if embedder == "clap":
+                assert active_clap is not None
+                return active_clap.encode(
+                    audios, sample_rate=cfg.audio_contract.sample_rate
+                )
+            assert loaded_model is not None
+            embs = _encode_batch(loaded_model.encoder, audios, resolved_device)
+            return np.stack(embs, axis=0).astype(np.float32)
+
         pending_paths: list[str] = []
         pending_audios: list[np.ndarray] = []
-        batch_sz = max(1, int(encode_batch_size))
+        emb_batches_seq: list[np.ndarray] = []
 
         for preset_path in iterator:
             try:
@@ -433,18 +642,18 @@ def build_preset_index(
             pending_audios.append(np.asarray(audio, dtype=np.float32))
 
             if len(pending_audios) >= batch_sz:
-                embeddings_list.extend(_encode_batch(loaded_model.encoder, pending_audios, resolved_device))
+                emb_batches_seq.append(_encode_pending(pending_audios))
                 indexed_paths.extend(pending_paths)
                 pending_audios.clear()
                 pending_paths.clear()
 
         if pending_audios:
-            embeddings_list.extend(_encode_batch(loaded_model.encoder, pending_audios, resolved_device))
+            emb_batches_seq.append(_encode_pending(pending_audios))
             indexed_paths.extend(pending_paths)
 
         embeddings_arr = (
-            np.stack(embeddings_list, axis=0).astype(np.float32)
-            if embeddings_list
+            np.concatenate(emb_batches_seq, axis=0).astype(np.float32)
+            if emb_batches_seq
             else np.empty((0, 0), dtype=np.float32)
         )
 
@@ -463,23 +672,28 @@ def build_preset_index(
         f"skipped_load={skipped_load}, skipped_silent={skipped_silent}, skipped_invalid={skipped_invalid}"
     )
 
+    metadata: dict[str, Any] = {
+        "embedder": embedder,
+        "checkpoint": str(checkpoint_path) if checkpoint_path is not None else None,
+        "presets_dir": str(resolved_presets_dir),
+        "instrument": cfg.instrument,
+        "schema_version": cfg.schema_version,
+        "sample_rate": cfg.audio_contract.sample_rate,
+        "use_keyword_filter": use_keyword_filter,
+        "num_discovered": len(all_presets),
+        "num_indexed": len(indexed_paths),
+        "unique_embeddings": unique_count,
+        "skipped_load": skipped_load,
+        "skipped_silent": skipped_silent,
+        "skipped_invalid": skipped_invalid,
+    }
+    if embedder == "clap":
+        metadata["clap_model_id"] = clap_model_id
+
     index = PresetIndex(
         preset_paths=indexed_paths,
         embeddings=embeddings_arr,
-        metadata={
-            "checkpoint": str(checkpoint_path),
-            "presets_dir": str(resolved_presets_dir),
-            "instrument": cfg.instrument,
-            "schema_version": cfg.schema_version,
-            "sample_rate": cfg.audio_contract.sample_rate,
-            "use_keyword_filter": use_keyword_filter,
-            "num_discovered": len(all_presets),
-            "num_indexed": len(indexed_paths),
-            "unique_embeddings": unique_count,
-            "skipped_load": skipped_load,
-            "skipped_silent": skipped_silent,
-            "skipped_invalid": skipped_invalid,
-        },
+        metadata=metadata,
     )
     index.save(output_path)
     return index
@@ -492,8 +706,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        required=True,
-        help="Path to trained InverseSynthModel `.pt` checkpoint.",
+        default=None,
+        help="Path to trained InverseSynthModel `.pt` checkpoint (required for --embedder synth).",
+    )
+    parser.add_argument(
+        "--embedder",
+        choices=["clap", "synth"],
+        default="synth",
+        help="Audio embedding backend: 'synth' (default, InverseSynthModel encoder) or 'clap' (pretrained LAION-CLAP).",
+    )
+    parser.add_argument(
+        "--clap-model",
+        type=str,
+        default=DEFAULT_CLAP_MODEL_ID,
+        help=f"HuggingFace CLAP model ID when --embedder clap is used (default: {DEFAULT_CLAP_MODEL_ID}).",
     )
     parser.add_argument(
         "--output",
@@ -511,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         "--config",
         type=Path,
         default=None,
-        help="Optional explicit parameter schema JSON (defaults to checkpoint config_dict).",
+        help="Optional explicit parameter schema JSON (defaults to checkpoint config_dict or configs/bass_v1.json).",
     )
     parser.add_argument(
         "--vst-path",
@@ -564,9 +790,12 @@ def main(argv: list[str] | None = None) -> int:
         "--encode-batch-size",
         type=int,
         default=16,
-        help="Batch size for AudioEncoder inference per worker (default: 16).",
+        help="Batch size for audio encoder inference (default: 16).",
     )
     args = parser.parse_args(argv)
+
+    if args.embedder == "synth" and args.checkpoint is None:
+        parser.error("--checkpoint is required when --embedder synth is selected.")
 
     index = build_preset_index(
         checkpoint_path=args.checkpoint,
@@ -582,10 +811,12 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         workers=args.workers,
         encode_batch_size=args.encode_batch_size,
+        embedder=args.embedder,
+        clap_model_id=args.clap_model,
     )
     print(
         f"Saved PresetIndex with {len(index)} presets "
-        f"(dim={index.embeddings.shape[1]}) to: {args.output}"
+        f"(embedder={args.embedder}, dim={index.embeddings.shape[1]}) to: {args.output}"
     )
     return 0
 
