@@ -32,6 +32,7 @@ from src.config import (
 from src.extractors.base import StemExtractor
 from src.extractors.demucs_bass import DemucsBassExtractor, load_audio_file
 from src.synth.host import SerumHost, SynthBackend
+from src.synth.preset_index import PresetIndex, PresetMatch
 
 
 def _write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> None:
@@ -108,6 +109,57 @@ def _import_model_classes() -> tuple[type[Any], type[Any], type[Any]]:
         return AudioEncoder, SerumParamHead, InverseSynthModel
 
 
+def load_inverse_synth_checkpoint(
+    checkpoint_path: Path | str,
+    device: str | torch.device = "cpu",
+    explicit_config: SynthConfig | None = None,
+    explicit_config_path: Path | str | None = None,
+) -> tuple[Any, SynthConfig]:
+    """Load an `InverseSynthModel` and its `SynthConfig` from a `.pt` checkpoint."""
+    ckpt_path = Path(checkpoint_path)
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Model checkpoint not found: {ckpt_path}")
+
+    ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+    if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
+        raise ValueError(
+            f"Invalid checkpoint format in '{ckpt_path}': expected a dict containing 'model_state_dict'."
+        )
+
+    if explicit_config is not None:
+        cfg = explicit_config
+    elif explicit_config_path is not None:
+        cfg = SynthConfig.from_json(explicit_config_path)
+    elif "config_dict" in ckpt and isinstance(ckpt["config_dict"], dict):
+        cfg = _synth_config_from_dict(ckpt["config_dict"])
+    else:
+        cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+
+    model_kwargs = dict(ckpt.get("model_kwargs") or {})
+    latent_dim = int(model_kwargs.get("latent_dim", 256))
+    hidden_dim = int(model_kwargs.get("hidden_dim", latent_dim))
+    condition_dim = int(model_kwargs.get("condition_dim", 0))
+    dropout = float(model_kwargs.get("dropout", 0.1))
+
+    AudioEncoder, SerumParamHead, InverseSynthModel = _import_model_classes()
+    encoder = AudioEncoder(
+        sample_rate=cfg.audio_contract.sample_rate,
+        latent_dim=latent_dim,
+    )
+    head = SerumParamHead(
+        config=cfg,
+        latent_dim=latent_dim,
+        condition_dim=condition_dim,
+        hidden_dim=hidden_dim,
+        dropout=dropout,
+    )
+    model = InverseSynthModel(encoder=encoder, head=head, config=cfg)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device)
+    model.eval()
+    return model, cfg
+
+
 @dataclass
 class PipelineResult:
     """Structured output returned by `InverseSynthPipeline.run()`."""
@@ -122,6 +174,8 @@ class PipelineResult:
     one_shot: DryOneShot
     extraction_metadata: dict[str, Any] = field(default_factory=dict)
     normalization_metadata: dict[str, Any] = field(default_factory=dict)
+    retrieved_presets: list[dict[str, Any]] = field(default_factory=list)
+    retrieval_blend: float | None = None
 
 
 class InverseSynthPipeline:
@@ -141,12 +195,25 @@ class InverseSynthPipeline:
         pitch_backend: PitchBackend = "auto",
         device: str | None = None,
         enable_synth_export: bool = True,
+        preset_index_path: Path | str | None = None,
+        retrieval_blend: float = 0.5,
+        retrieval_top_k: int = 3,
     ) -> None:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.vst_path = Path(vst_path) if vst_path is not None else None
         self.synth_backend: SynthBackend = synth_backend
         self.enable_synth_export = enable_synth_export
+        self.preset_index_path = (
+            Path(preset_index_path) if preset_index_path is not None else None
+        )
+        self.retrieval_blend = float(np.clip(retrieval_blend, 0.0, 1.0))
+        self.retrieval_top_k = max(1, int(retrieval_top_k))
+        self.preset_index: PresetIndex | None = (
+            PresetIndex.load(self.preset_index_path)
+            if self.preset_index_path is not None
+            else None
+        )
 
         self.config: SynthConfig
         self.model: Any
@@ -185,47 +252,47 @@ class InverseSynthPipeline:
         explicit_config: SynthConfig | None = None,
         explicit_config_path: Path | None = None,
     ) -> tuple[Any, SynthConfig]:
-        if not checkpoint_path.exists():
-            raise FileNotFoundError(f"Model checkpoint not found: {checkpoint_path}")
-
-        ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
-        if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
-            raise ValueError(
-                f"Invalid checkpoint format in '{checkpoint_path}': expected a dict containing 'model_state_dict'."
-            )
-
-        if explicit_config is not None:
-            cfg = explicit_config
-        elif explicit_config_path is not None:
-            cfg = SynthConfig.from_json(explicit_config_path)
-        elif "config_dict" in ckpt and isinstance(ckpt["config_dict"], dict):
-            cfg = _synth_config_from_dict(ckpt["config_dict"])
-        else:
-            cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
-
-        model_kwargs = dict(ckpt.get("model_kwargs") or {})
-        latent_dim = int(model_kwargs.get("latent_dim", 256))
-        hidden_dim = int(model_kwargs.get("hidden_dim", latent_dim))
-        condition_dim = int(model_kwargs.get("condition_dim", 0))
-        dropout = float(model_kwargs.get("dropout", 0.1))
-
-        AudioEncoder, SerumParamHead, InverseSynthModel = _import_model_classes()
-        encoder = AudioEncoder(
-            sample_rate=cfg.audio_contract.sample_rate,
-            latent_dim=latent_dim,
+        return load_inverse_synth_checkpoint(
+            checkpoint_path=checkpoint_path,
+            device=self.device,
+            explicit_config=explicit_config,
+            explicit_config_path=explicit_config_path,
         )
-        head = SerumParamHead(
-            config=cfg,
-            latent_dim=latent_dim,
-            condition_dim=condition_dim,
-            hidden_dim=hidden_dim,
-            dropout=dropout,
-        )
-        model = InverseSynthModel(encoder=encoder, head=head, config=cfg)
-        model.load_state_dict(ckpt["model_state_dict"])
-        model.to(self.device)
-        model.eval()
-        return model, cfg
+
+    def _decode_model_output(self, out: dict[str, Any]) -> dict[str, float]:
+        cont_vals = out["continuous"][0].detach().cpu().tolist()
+        cat_logits = out["categorical"]
+        cont_index = {
+            spec.name: idx for idx, spec in enumerate(self.config.continuous_params)
+        }
+        decoded: dict[str, float] = {}
+        for spec in self.config.parameters:
+            if spec.type == "continuous":
+                decoded[spec.name] = float(cont_vals[cont_index[spec.name]])
+            else:
+                logits = cat_logits[spec.name][0]
+                cls_idx = int(logits.argmax(dim=-1).item())
+                decoded[spec.name] = float(spec.class_to_normalized(cls_idx))
+        return decoded
+
+    def _blend_params(
+        self,
+        base_params: dict[str, float],
+        predicted_params: dict[str, float],
+        blend: float,
+    ) -> dict[str, float]:
+        alpha = float(np.clip(blend, 0.0, 1.0))
+        blended: dict[str, float] = {}
+        for spec in self.config.parameters:
+            pred_val = float(np.clip(predicted_params[spec.name], 0.0, 1.0))
+            base_val = float(np.clip(base_params.get(spec.name, pred_val), 0.0, 1.0))
+            if spec.type == "continuous":
+                lo, hi = spec.value_range
+                val = (1.0 - alpha) * base_val + alpha * pred_val
+                blended[spec.name] = float(np.clip(val, lo, hi))
+            else:
+                blended[spec.name] = pred_val if alpha >= 0.5 else base_val
+        return blended
 
     def _get_extractor(self, target: str) -> StemExtractor:
         if self._extractor is not None:
@@ -301,18 +368,48 @@ class InverseSynthPipeline:
             extra_metadata={"source_path": str(in_path), "target": target},
         )
 
-        # Stage 3: Neural Inverse Synth Inference
+        # Stage 3: Neural Inverse Synth Inference (+ optional Preset Retrieval)
         audio_tensor = (
             torch.from_numpy(np.asarray(one_shot.audio, dtype=np.float32))
             .unsqueeze(0)
             .to(self.device)
         )
+        embedding: torch.Tensor | None = None
         with torch.no_grad():
-            raw_pred = self.model.predict_params(audio_tensor)
+            if self.preset_index is not None:
+                out = self.model(audio_tensor)
+                if isinstance(out, dict) and "embedding" in out:
+                    embedding = out["embedding"][0]
+                elif hasattr(self.model, "encoder"):
+                    embedding = self.model.encoder(audio_tensor)[0]
+
+                if (
+                    isinstance(out, dict)
+                    and "continuous" in out
+                    and "categorical" in out
+                ):
+                    raw_pred = self._decode_model_output(out)
+                else:
+                    raw_pred = self.model.predict_params(audio_tensor)
+            else:
+                raw_pred = self.model.predict_params(audio_tensor)
 
         predicted_params: dict[str, float] = {
             str(k): float(np.clip(float(v), 0.0, 1.0)) for k, v in raw_pred.items()
         }
+
+        matches: list[PresetMatch] = []
+        retrieved_presets: list[dict[str, Any]] = []
+        if self.preset_index is not None and embedding is not None:
+            matches = self.preset_index.query(embedding, top_k=self.retrieval_top_k)
+            retrieved_presets = [
+                {
+                    "rank": m.rank,
+                    "preset_path": str(m.preset_path),
+                    "score": round(float(m.score), 4),
+                }
+                for m in matches
+            ]
 
         # Optional: save normalized input one-shot WAV for A/B comparison
         normalized_input_wav_path: Path | None = None
@@ -330,6 +427,8 @@ class InverseSynthPipeline:
         sidecar_path = out_path.with_suffix(".params.json")
         preset_path: Path | None = None
         preview_wav_path: Path | None = None
+        final_params: dict[str, float] = predicted_params
+        applied_base_preset: str | None = None
         export_metadata: dict[str, Any] = {
             "source_audio": str(in_path),
             "target": target,
@@ -337,13 +436,28 @@ class InverseSynthPipeline:
             "extraction": extraction_metadata,
             "normalization": one_shot.metadata,
         }
+        if self.preset_index is not None:
+            export_metadata["retrieved_presets"] = retrieved_presets
+            export_metadata["retrieval_blend"] = self.retrieval_blend
 
         if self.enable_synth_export:
             host = self._get_synth_host()
+            if matches and matches[0].preset_path.exists():
+                top_match = matches[0]
+                if host.load_preset(top_match.preset_path):
+                    base_params = host.get_schema_params(self.config)
+                    final_params = self._blend_params(
+                        base_params=base_params,
+                        predicted_params=predicted_params,
+                        blend=self.retrieval_blend,
+                    )
+                    applied_base_preset = str(top_match.preset_path)
+                    export_metadata["applied_base_preset"] = applied_base_preset
+
             exported = host.export_preset(
                 output_path=out_path,
                 config=self.config,
-                predicted_params=predicted_params,
+                predicted_params=final_params,
                 metadata=export_metadata,
             )
             if exported == out_path and out_path.exists():
@@ -366,7 +480,7 @@ class InverseSynthPipeline:
                 "schema_version": self.config.schema_version,
                 "vst_state_saved": False,
                 "preset_file": str(out_path),
-                "parameters": {k: round(float(v), 6) for k, v in predicted_params.items()},
+                "parameters": {k: round(float(v), 6) for k, v in final_params.items()},
                 "metadata": export_metadata,
             }
             sidecar_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -374,7 +488,7 @@ class InverseSynthPipeline:
         return PipelineResult(
             input_path=in_path,
             target=target,
-            predicted_params=predicted_params,
+            predicted_params=final_params,
             preset_path=preset_path,
             params_json_path=sidecar_path,
             normalized_input_wav_path=normalized_input_wav_path,
@@ -382,6 +496,8 @@ class InverseSynthPipeline:
             one_shot=one_shot,
             extraction_metadata=extraction_metadata,
             normalization_metadata=dict(one_shot.metadata),
+            retrieved_presets=retrieved_presets,
+            retrieval_blend=self.retrieval_blend if self.preset_index is not None else None,
         )
 
 
@@ -458,6 +574,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Torch device override (e.g. 'cuda' or 'cpu').",
     )
+    parser.add_argument(
+        "--preset-index",
+        type=Path,
+        default=None,
+        help="Optional PresetIndex `.npz` path for preset retrieval + knob refinement.",
+    )
+    parser.add_argument(
+        "--blend",
+        type=float,
+        default=0.5,
+        help="Retrieval knob blend factor: 0.0 = pure retrieved preset, 1.0 = full predicted override (default: 0.5).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Number of top matching presets to retrieve from the preset index (default: 3).",
+    )
     args = parser.parse_args(argv)
 
     pipeline = InverseSynthPipeline(
@@ -468,6 +602,9 @@ def main(argv: list[str] | None = None) -> int:
         pitch_backend=args.pitch_backend,
         device=args.device,
         enable_synth_export=not args.no_vst,
+        preset_index_path=args.preset_index,
+        retrieval_blend=args.blend,
+        retrieval_top_k=args.top_k,
     )
     result = pipeline.run(
         audio_path=args.input,
@@ -481,6 +618,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Params JSON : {result.params_json_path}")
     if result.preset_path is not None:
         print(f"  VST Preset  : {result.preset_path}")
+    if result.retrieved_presets:
+        top = result.retrieved_presets[0]
+        print(
+            f"  Top Preset  : {top['preset_path']} "
+            f"(score={top['score']:.4f}, blend={result.retrieval_blend})"
+        )
     if result.normalized_input_wav_path is not None:
         print(f"  Input 1-Shot: {result.normalized_input_wav_path}")
     if result.preview_wav_path is not None:

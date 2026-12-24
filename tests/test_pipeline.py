@@ -20,7 +20,7 @@ from src.audio.normalize import (
 )
 from src.config import DEFAULT_CONFIG_PATH, AudioContract, SynthConfig
 from src.extractors.base import ExtractionResult, StemExtractor
-from src.model.dataset import ShardedSerumDataset, split_shards
+from src.model.dataset import CachedMelDataset, ShardedSerumDataset, split_shards
 from src.model.encoder import AudioEncoder
 from src.model.heads import InverseSynthLoss, InverseSynthModel, SerumParamHead
 from src.model.train import train
@@ -31,6 +31,7 @@ from src.synth.dataset_gen import (
     mutate_parameters,
 )
 from src.synth.host import apply_domain_randomization, discover_presets
+from src.synth.preset_index import PresetIndex
 
 
 def _fake_encode_flac(audio: np.ndarray, sample_rate: int, subtype: str = "PCM_16") -> bytes:
@@ -280,4 +281,101 @@ def test_mutations_per_preset_reduces_preset_reloads(tmp_path: Path) -> None:
     )
     assert stats.total_samples == 10
     assert host.load_calls == 2
+
+
+def test_cached_mel_training_and_equivalence(tmp_path: Path) -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    shards_dir = tmp_path / "shards"
+    ckpt_dir = tmp_path / "checkpoints"
+    rng = np.random.default_rng(99)
+
+    with (
+        patch("src.synth.dataset_gen.encode_flac_bytes", side_effect=_fake_encode_flac),
+        patch("src.synth.dataset_gen.decode_flac_bytes", side_effect=_fake_decode_flac),
+    ):
+        base_params = {p.name: 0.5 for p in cfg.parameters}
+        with TarShardWriter(shards_dir, samples_per_shard=2) as writer:
+            for i in range(4):
+                vst_vals, cont, cat = mutate_parameters(base_params, cfg, rng)
+                audio = (0.4 * rng.standard_normal(cfg.audio_contract.num_samples)).astype(
+                    np.float32
+                )
+                writer.write_sample(
+                    sample_id=f"bass_{i:06d}",
+                    audio=audio,
+                    sample_rate=cfg.audio_contract.sample_rate,
+                    metadata={
+                        "sample_id": f"bass_{i:06d}",
+                        "instrument": "bass",
+                        "continuous": cont,
+                        "categorical": cat,
+                        "params": vst_vals,
+                    },
+                )
+
+        ds = ShardedSerumDataset(shards_dir, cfg)
+        encoder = AudioEncoder(sample_rate=cfg.audio_contract.sample_rate, latent_dim=64)
+        head = SerumParamHead(config=cfg, latent_dim=64, hidden_dim=64)
+        model = InverseSynthModel(encoder=encoder, head=head, config=cfg)
+        model.eval()
+
+        # Verify is_mel=True matches raw audio forward pass
+        raw_audio = ds[0]["audio"].unsqueeze(0)
+        with torch.no_grad():
+            out_raw = model(raw_audio, is_mel=False)
+            mel = encoder.compute_log_mel(raw_audio)
+            out_mel = model(mel, is_mel=True)
+        assert torch.allclose(out_raw["continuous"], out_mel["continuous"], atol=1e-5)
+
+        cached = CachedMelDataset.from_dataset(
+            ds, encoder=encoder, device=torch.device("cpu"), batch_size=2, num_workers=0
+        )
+        assert len(cached) == 4
+        assert cached.memory_mb > 0.0
+        assert cached[0]["audio"].ndim == 3  # (1, n_mels, T)
+
+        # Verify 1-epoch train(..., cache_mels=True) works end-to-end
+        train(
+            shards_dir=shards_dir,
+            config_path=DEFAULT_CONFIG_PATH,
+            checkpoint_dir=ckpt_dir,
+            epochs=1,
+            batch_size=2,
+            lr=1e-3,
+            val_fraction=0.5,
+            num_workers=0,
+            latent_dim=64,
+            device="cpu",
+            cache_mels=True,
+        )
+        assert (ckpt_dir / "best.pt").exists()
+
+
+def test_preset_index_retrieval_and_pipeline_integration(tmp_path: Path) -> None:
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    # Save a tiny PresetIndex with 3 orthogonal embeddings
+    p0 = tmp_path / "Deep_Sub.SerumPreset"
+    p1 = tmp_path / "Neuro_Growl.SerumPreset"
+    p2 = tmp_path / "Reese_Bass.SerumPreset"
+    for p in (p0, p1, p2):
+        p.write_bytes(b"preset")
+
+    embs = np.eye(3, 64, dtype=np.float32)
+    idx = PresetIndex(
+        preset_paths=[str(p0), str(p1), str(p2)],
+        embeddings=embs,
+        metadata={"instrument": "bass"},
+    )
+    idx_path = tmp_path / "preset_index.npz"
+    idx.save(idx_path)
+
+    loaded = PresetIndex.load(idx_path)
+    query_vec = torch.zeros(64, dtype=torch.float32)
+    query_vec[1] = 1.0
+    matches = loaded.query(query_vec, top_k=2)
+    assert len(matches) == 2
+    assert matches[0].preset_path == p1
+    assert matches[0].score == pytest.approx(1.0, abs=1e-5)
+    assert matches[0].rank == 1
+
 
