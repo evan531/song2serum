@@ -544,20 +544,50 @@ class BassOneShotNormalizer:
         if seg_start is not None:
             segments.append((seg_start, len(f0)))
 
-        best_seg = segments[0]
+        clip_peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+        best_seg: tuple[int, int] | None = None
         best_score = -1.0
         for s, e in segments:
             dur = (e - s) * frame_dur
             start_sample = s * hop_length
             end_sample = min(len(mono), e * hop_length)
-            rms = float(np.sqrt(np.mean(mono[start_sample:end_sample] ** 2) + 1e-12))
+            seg_audio = mono[start_sample:end_sample]
+            if seg_audio.size == 0:
+                continue
+            seg_peak = float(np.max(np.abs(seg_audio)))
+            # Reject quiet tail/bleed artifacts (<35% of clip peak) so we never slice background noise
+            if clip_peak > 1e-6 and seg_peak < 0.35 * clip_peak:
+                continue
+            rms = float(np.sqrt(np.mean(seg_audio * seg_audio) + 1e-12))
             mean_conf = float(np.mean(conf[s:e]))
             pitch_std = float(np.std(midi_track[s:e]))
-            # Favor sustained, loud, high-confidence, pitch-stable notes
-            score = min(dur, self.contract.duration_sec) * rms * mean_conf / (1.0 + pitch_std)
+            # Favor loud (rms^2), sustained, high-confidence, pitch-stable notes
+            score = min(dur, self.contract.duration_sec) * (rms * rms) * mean_conf / (1.0 + pitch_std)
             if score > best_score:
                 best_score = score
                 best_seg = (s, e)
+
+        if best_seg is None:
+            # No sufficiently loud voiced segment found -> signal fallback to next backend / loudest window
+            win_samples = min(len(mono), self.contract.num_samples)
+            step = max(1, int(0.1 * sr))
+            best_start = 0
+            best_rms = -1.0
+            for s_idx in range(0, max(1, len(mono) - win_samples + 1), step):
+                seg = mono[s_idx : s_idx + win_samples]
+                rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+                if rms > best_rms:
+                    best_rms = rms
+                    best_start = s_idx
+            start_sec = best_start / float(sr)
+            end_sec = min(len(mono) / float(sr), start_sec + self.contract.duration_sec)
+            return _DetectedNote(
+                start_sec=start_sec,
+                end_sec=end_sec,
+                midi_pitch=float(self.contract.target_midi_note),
+                confidence=0.0,
+                backend=backend,
+            )
 
         s, e = best_seg
         median_midi = float(np.median(midi_track[s:e]))
