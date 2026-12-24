@@ -183,24 +183,27 @@ class AudioEncoder(nn.Module):
                 f"Expected audio tensor of shape (B, T), (B, 1, T), or (T,), got {tuple(audio.shape)}"
             )
 
-        # Compute STFT in float32 for numerical stability under AMP
+        # Compute STFT, power spectrum, and Mel projection strictly in float32.
+        # Under CUDA float16 AMP, `torch.matmul` otherwise downcasts `power_spec`
+        # (>65504 for loud bass fundamentals) to float16 -> Inf -> 0*Inf = NaN.
         orig_dtype = audio.dtype
-        audio_f32 = audio.float()
-        window = self.window.to(dtype=torch.float32)
-        mel_basis = self.mel_basis.to(dtype=torch.float32)
+        with torch.amp.autocast(device_type=audio.device.type, enabled=False):
+            audio_f32 = audio.float()
+            window = self.window.to(dtype=torch.float32)
+            mel_basis = self.mel_basis.to(dtype=torch.float32)
 
-        stft = torch.stft(
-            audio_f32,
-            n_fft=self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.win_length,
-            window=window,
-            center=True,
-            return_complex=True,
-        )
-        power_spec = stft.real.pow(2) + stft.imag.pow(2)  # (B, n_freqs, T_frames)
-        mel_spec = torch.matmul(mel_basis, power_spec)  # (B, n_mels, T_frames)
-        log_mel = torch.log(mel_spec.clamp_min(self.log_eps))
+            stft = torch.stft(
+                audio_f32,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=window,
+                center=True,
+                return_complex=True,
+            )
+            power_spec = stft.real.pow(2) + stft.imag.pow(2)  # (B, n_freqs, T_frames)
+            mel_spec = torch.matmul(mel_basis, power_spec)  # (B, n_mels, T_frames)
+            log_mel = torch.log(mel_spec.clamp_min(self.log_eps))
         return log_mel.unsqueeze(1).to(dtype=orig_dtype)
 
     def freeze(self) -> None:

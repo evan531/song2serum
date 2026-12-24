@@ -41,6 +41,7 @@ def _run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     scaler: torch.amp.GradScaler | None = None,
     use_amp: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
 ) -> dict[str, float]:
     is_train = optimizer is not None
     model.train(is_train)
@@ -72,9 +73,18 @@ def _run_epoch(
                 assert optimizer is not None
                 optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            with torch.amp.autocast(
+                device_type=device.type, dtype=amp_dtype, enabled=use_amp
+            ):
                 preds = model(audio)
-                loss, metrics = criterion(preds, targets)
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                preds_f32 = {
+                    "continuous": preds["continuous"].float(),
+                    "categorical": {
+                        k: v.float() for k, v in preds["categorical"].items()
+                    },
+                }
+                loss, metrics = criterion(preds_f32, targets)
 
             if is_train:
                 assert optimizer is not None
@@ -134,6 +144,11 @@ def train(
     set_seed(seed)
     dev = resolve_device(device)
     use_amp = dev.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
 
     config = SynthConfig.from_json(config_path)
     ckpt_dir = Path(checkpoint_dir)
@@ -215,7 +230,8 @@ def train(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
+    use_grad_scaler = use_amp and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_grad_scaler else None
 
     best_val_loss = float("inf")
     best_path = ckpt_dir / "best.pt"
@@ -238,6 +254,7 @@ def train(
             optimizer=optimizer,
             scaler=scaler,
             use_amp=use_amp,
+            amp_dtype=amp_dtype,
         )
         if val_loader is not None:
             val_metrics = _run_epoch(
@@ -248,6 +265,7 @@ def train(
                 optimizer=None,
                 scaler=None,
                 use_amp=use_amp,
+                amp_dtype=amp_dtype,
             )
             monitor_loss = val_metrics["loss"]
         else:
