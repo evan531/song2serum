@@ -500,5 +500,33 @@ def test_native_serumpreset_codec_roundtrip() -> None:
     assert b"growl_osc" in exp_cbor
 
 
+def test_stage2_manual_slicing_and_pitch_shift_modes() -> None:
+    sr = 44100
+    t = np.linspace(0.0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
+    f0 = midi_to_hz(40)  # E2
+    audio = (0.5 * np.sin(2.0 * np.pi * f0 * t)).astype(np.float32)
+
+    # 1. Manual slice with pitch_shift_mode="none"
+    norm_none = BassOneShotNormalizer(pitch_backend="autocorr", pitch_shift_mode="none")
+    shot_none = norm_none.normalize(audio, sample_rate=sr, start_sec=0.5, slice_duration_sec=1.5)
+    assert shot_none.audio.shape == (88200,)
+    assert shot_none.metadata["manual_slice"] is True
+    assert shot_none.metadata["slice_start_sec"] == pytest.approx(0.5, abs=1e-3)
+    assert shot_none.metadata["slice_end_sec"] == pytest.approx(2.0, abs=1e-3)
+    assert shot_none.metadata["pitch_shift_semitones"] == 0.0
+    assert shot_none.metadata["pitch_shift_skipped"] == "disabled"
+
+    # 2. Low-confidence noise skips shifting cleanly instead of guessing
+    rng = np.random.default_rng(11)
+    noise = (0.2 * rng.standard_normal(2 * sr)).astype(np.float32)
+    norm_resamp = BassOneShotNormalizer(
+        pitch_backend="autocorr", pitch_shift_mode="resample", min_pitch_confidence=0.7
+    )
+    shot_noise = norm_resamp.normalize(noise, sample_rate=sr)
+    assert shot_noise.metadata["pitch_shift_semitones"] == 0.0
+    assert str(shot_noise.metadata["pitch_shift_skipped"]).startswith("low_confidence")
+
+
+
 
 

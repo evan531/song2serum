@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import tempfile
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +23,7 @@ from scipy.signal import resample_poly
 from src.config import AudioContract
 
 PitchBackend = Literal["auto", "basic-pitch", "crepe", "pyin", "autocorr"]
+PitchShiftMode = Literal["resample", "none", "phase_vocoder"]
 
 
 def midi_to_hz(midi_note: float) -> float:
@@ -115,7 +117,7 @@ def pad_or_trim(audio: np.ndarray, num_samples: int) -> np.ndarray:
 def apply_edge_fades(
     audio: np.ndarray,
     sample_rate: int,
-    fade_in_ms: float = 5.0,
+    fade_in_ms: float = 3.0,
     fade_out_ms: float = 15.0,
 ) -> np.ndarray:
     out = audio.copy()
@@ -129,31 +131,42 @@ def apply_edge_fades(
     return out
 
 
-def pitch_shift_audio(audio: np.ndarray, sample_rate: int, semitones: float) -> np.ndarray:
-    """Shift pitch by `semitones` while preserving duration."""
-    if abs(semitones) < 1e-3:
-        return audio.astype(np.float32, copy=True)
+def pitch_shift_audio(
+    audio: np.ndarray,
+    sample_rate: int,
+    semitones: float,
+    mode: PitchShiftMode = "resample",
+) -> np.ndarray:
+    """Shift pitch by `semitones` using clean polyphase resampling (default) or phase vocoder.
 
-    # Prefer librosa's phase-vocoder pitch shift when installed.
-    try:
-        import librosa
+    Why `resample` is the default for bass one-shots:
+    Phase-vocoder pitch shifting (`librosa.effects.pitch_shift`) smears transients and
+    destroys harmonic phase coherence on distorted/sub bass. Band-limited polyphase
+    resampling (`scipy.signal.resample_poly`) preserves full punch, sub weight, and
+    distortion harmonics cleanly, matching sampler Classic-mode transposition.
+    """
+    arr = np.asarray(audio, dtype=np.float32)
+    if mode == "none" or abs(semitones) < 1e-3:
+        return arr.astype(np.float32, copy=True)
 
-        shifted = librosa.effects.pitch_shift(
-            y=audio.astype(np.float32),
-            sr=sample_rate,
-            n_steps=float(semitones),
-        )
-        return pad_or_trim(shifted.astype(np.float32), len(audio))
-    except ImportError:
-        pass
+    if mode == "phase_vocoder":
+        try:
+            import librosa
 
-    # Fallback: resampling pitch shift (changes speed slightly, then pads/trims to contract length).
-    ratio = 2.0 ** (semitones / 12.0)
-    resampled_len = max(1, int(round(len(audio) / ratio)))
-    x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
-    x_new = np.linspace(0.0, 1.0, resampled_len, endpoint=False)
-    shifted = np.interp(x_new, x_old, audio).astype(np.float32)
-    return pad_or_trim(shifted, len(audio))
+            shifted = librosa.effects.pitch_shift(
+                y=arr,
+                sr=sample_rate,
+                n_steps=float(semitones),
+            )
+            return pad_or_trim(shifted.astype(np.float32), len(arr))
+        except ImportError:
+            pass
+
+    # Clean band-limited polyphase resampling (ratio > 1 pitches UP -> shorter audio)
+    ratio = 2.0 ** (float(semitones) / 12.0)
+    frac = Fraction(1.0 / ratio).limit_denominator(512)
+    shifted = resample_poly(arr, frac.numerator, frac.denominator).astype(np.float32)
+    return pad_or_trim(shifted, len(arr))
 
 
 @dataclass
@@ -178,12 +191,16 @@ class BassOneShotNormalizer:
         self,
         contract: AudioContract | None = None,
         pitch_backend: PitchBackend = "auto",
+        pitch_shift_mode: PitchShiftMode = "resample",
+        min_pitch_confidence: float = 0.70,
         min_bass_hz: float = 27.5,  # A0
         max_bass_hz: float = 261.63,  # C4
         min_note_sec: float = 0.2,
     ) -> None:
         self.contract = contract or AudioContract()
         self.pitch_backend = pitch_backend
+        self.pitch_shift_mode: PitchShiftMode = pitch_shift_mode
+        self.min_pitch_confidence = float(min_pitch_confidence)
         self.min_bass_hz = min_bass_hz
         self.max_bass_hz = max_bass_hz
         self.min_note_sec = min_note_sec
@@ -193,8 +210,18 @@ class BassOneShotNormalizer:
         audio: np.ndarray,
         sample_rate: int,
         extra_metadata: dict[str, Any] | None = None,
+        start_sec: float | None = None,
+        slice_duration_sec: float | None = None,
     ) -> DryOneShot:
-        """Convert an arbitrary isolated bass stem into a strict DryOneShot."""
+        """Convert an arbitrary isolated bass stem into a strict DryOneShot.
+
+        Args:
+            audio: Input waveform (mono or multichannel).
+            sample_rate: Input sample rate in Hz.
+            extra_metadata: Optional extra metadata merged into `DryOneShot.metadata`.
+            start_sec: Optional manual slice start time in seconds (overrides auto-slicing).
+            slice_duration_sec: Optional slice duration in seconds (default: `contract.duration_sec`).
+        """
         mono = to_mono_float32(audio)
         sr = self.contract.sample_rate
         mono = resample_audio(mono, sample_rate, sr)
@@ -210,26 +237,60 @@ class BassOneShotNormalizer:
                     "detected_midi": None,
                     "detected_hz": None,
                     "pitch_shift_semitones": 0.0,
+                    "pitch_shift_mode": self.pitch_shift_mode,
                     "target_midi": self.contract.target_midi_note,
                     "pitch_backend": "none",
                 },
             )
 
-        note = self._detect_best_note(mono, sr)
-        start_idx = max(0, int(round(note.start_sec * sr)))
-        end_idx = min(len(mono), int(round(note.end_sec * sr)))
-        if end_idx - start_idx < int(0.05 * sr):
-            start_idx = 0
-            end_idx = min(len(mono), self.contract.num_samples)
+        if start_sec is not None:
+            dur = float(
+                self.contract.duration_sec
+                if slice_duration_sec is None
+                else min(slice_duration_sec, self.contract.duration_sec)
+            )
+            start_idx = max(0, min(int(round(start_sec * sr)), max(len(mono) - 1, 0)))
+            end_idx = min(len(mono), start_idx + max(1, int(round(dur * sr))))
+            sliced_raw = mono[start_idx:end_idx]
+            if self.pitch_shift_mode == "none":
+                note = _DetectedNote(
+                    start_sec=start_idx / float(sr),
+                    end_sec=end_idx / float(sr),
+                    midi_pitch=float(self.contract.target_midi_note),
+                    confidence=0.0,
+                    backend="disabled",
+                )
+            else:
+                note = self._detect_best_note(sliced_raw, sr)
+        else:
+            note = self._detect_best_note(mono, sr)
+            start_idx = max(0, int(round(note.start_sec * sr)))
+            end_idx = min(len(mono), int(round(note.end_sec * sr)))
+            if end_idx - start_idx < int(0.05 * sr):
+                start_idx = 0
+                end_idx = min(len(mono), self.contract.num_samples)
+            sliced_raw = mono[start_idx:end_idx]
 
-        sliced = mono[start_idx:end_idx]
-        sliced = apply_edge_fades(sliced, sr)
+        sliced = apply_edge_fades(sliced_raw, sr)
         sliced = pad_or_trim(sliced, self.contract.num_samples)
 
-        # Shift to target note (C2 = MIDI 36), clamped to +/- 18 semitones to avoid extreme artifacts
-        raw_shift = float(self.contract.target_midi_note) - float(note.midi_pitch)
-        clamped_shift = float(np.clip(raw_shift, -18.0, 18.0))
-        shifted = pitch_shift_audio(sliced, sr, clamped_shift)
+        # Only pitch-shift when enabled AND confidence meets threshold (avoid shifting on noisy guesses)
+        shift_skipped_reason: str | None = None
+        if self.pitch_shift_mode == "none":
+            clamped_shift = 0.0
+            shift_skipped_reason = "disabled"
+        elif note.confidence < self.min_pitch_confidence:
+            clamped_shift = 0.0
+            shift_skipped_reason = (
+                f"low_confidence({note.confidence:.2f}<{self.min_pitch_confidence:.2f})"
+            )
+        else:
+            raw_shift = float(self.contract.target_midi_note) - float(note.midi_pitch)
+            clamped_shift = float(np.clip(raw_shift, -12.0, 12.0))
+
+        shifted = pitch_shift_audio(
+            sliced, sr, clamped_shift, mode=self.pitch_shift_mode
+        )
         shifted = pad_or_trim(shifted, self.contract.num_samples)
 
         normalized, orig_peak = peak_normalize(shifted, target_peak=0.99)
@@ -243,6 +304,9 @@ class BassOneShotNormalizer:
             "target_midi": self.contract.target_midi_note,
             "target_note_name": self.contract.target_note_name,
             "pitch_shift_semitones": round(clamped_shift, 3),
+            "pitch_shift_mode": self.pitch_shift_mode,
+            "pitch_shift_skipped": shift_skipped_reason,
+            "manual_slice": start_sec is not None,
             "slice_start_sec": round(start_idx / sr, 4),
             "slice_end_sec": round(end_idx / sr, 4),
             "pitch_confidence": round(float(note.confidence), 4),

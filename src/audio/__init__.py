@@ -3,6 +3,8 @@
 from src.audio.normalize import (
     BassOneShotNormalizer,
     DryOneShot,
+    PitchBackend,
+    PitchShiftMode,
     hz_to_midi,
     midi_to_hz,
     validate_dry_one_shot,
@@ -11,6 +13,8 @@ from src.audio.normalize import (
 __all__ = [
     "BassOneShotNormalizer",
     "DryOneShot",
+    "PitchBackend",
+    "PitchShiftMode",
     "hz_to_midi",
     "midi_to_hz",
     "validate_dry_one_shot",

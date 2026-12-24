@@ -21,7 +21,14 @@ from typing import Any
 import numpy as np
 import torch
 
-from src.audio.normalize import BassOneShotNormalizer, DryOneShot, PitchBackend
+from src.audio.normalize import (
+    BassOneShotNormalizer,
+    DryOneShot,
+    PitchBackend,
+    PitchShiftMode,
+    peak_normalize,
+    to_mono_float32,
+)
 from src.config import (
     AudioContract,
     DEFAULT_CONFIG_PATH,
@@ -173,6 +180,7 @@ class PipelineResult:
     normalized_input_wav_path: Path | None
     preview_wav_path: Path | None
     one_shot: DryOneShot
+    extracted_stem_wav_path: Path | None = None
     extraction_metadata: dict[str, Any] = field(default_factory=dict)
     normalization_metadata: dict[str, Any] = field(default_factory=dict)
     retrieved_presets: list[dict[str, Any]] = field(default_factory=list)
@@ -194,6 +202,7 @@ class InverseSynthPipeline:
         vst_path: Path | str | None = None,
         synth_backend: SynthBackend = "pedalboard",
         pitch_backend: PitchBackend = "auto",
+        pitch_shift_mode: PitchShiftMode = "resample",
         device: str | None = None,
         enable_synth_export: bool = True,
         preset_index_path: Path | str | None = None,
@@ -244,6 +253,7 @@ class InverseSynthPipeline:
         self.normalizer: BassOneShotNormalizer = normalizer or BassOneShotNormalizer(
             contract=self.config.audio_contract,
             pitch_backend=pitch_backend,
+            pitch_shift_mode=pitch_shift_mode,
         )
         self._synth_host: SerumHost | None = synth_host
 
@@ -329,6 +339,8 @@ class InverseSynthPipeline:
         target: str = "bass",
         skip_separation: bool = False,
         render_preview: bool = True,
+        start_sec: float | None = None,
+        slice_duration_sec: float | None = None,
     ) -> PipelineResult:
         """Run all 4 stages from an input audio file to a predicted Serum 2 preset.
 
@@ -367,6 +379,8 @@ class InverseSynthPipeline:
             audio=stem_audio,
             sample_rate=stem_sr,
             extra_metadata={"source_path": str(in_path), "target": target},
+            start_sec=start_sec,
+            slice_duration_sec=slice_duration_sec,
         )
 
         # Stage 3: Neural Inverse Synth Inference (+ optional Preset Retrieval)
@@ -412,9 +426,17 @@ class InverseSynthPipeline:
                 for m in matches
             ]
 
-        # Optional: save normalized input one-shot WAV for A/B comparison
+        # Optional: save raw Stage 1 stem + normalized Stage 2 one-shot WAV for A/B diagnostics
+        extracted_stem_wav_path: Path | None = None
         normalized_input_wav_path: Path | None = None
         if render_preview:
+            if not skip_separation:
+                extracted_stem_wav_path = out_path.with_name(
+                    f"{out_path.stem}_extracted_stem.wav"
+                )
+                stem_mono, _ = peak_normalize(to_mono_float32(stem_audio), target_peak=0.99)
+                _write_wav(extracted_stem_wav_path, stem_mono, stem_sr)
+
             normalized_input_wav_path = out_path.with_name(
                 f"{out_path.stem}_input_oneshot.wav"
             )
@@ -495,6 +517,7 @@ class InverseSynthPipeline:
             normalized_input_wav_path=normalized_input_wav_path,
             preview_wav_path=preview_wav_path,
             one_shot=one_shot,
+            extracted_stem_wav_path=extracted_stem_wav_path,
             extraction_metadata=extraction_metadata,
             normalization_metadata=dict(one_shot.metadata),
             retrieved_presets=retrieved_presets,
@@ -570,6 +593,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Stage 2 pitch detection backend.",
     )
     parser.add_argument(
+        "--pitch-shift-mode",
+        choices=["resample", "none", "phase_vocoder"],
+        default="resample",
+        help="Stage 2 pitch-shift method (default: resample; avoids phase-vocoder smearing on bass).",
+    )
+    parser.add_argument(
+        "--no-pitch-shift",
+        action="store_true",
+        help="Shortcut for --pitch-shift-mode none (keep original pitch untouched).",
+    )
+    parser.add_argument(
+        "--start-sec",
+        type=float,
+        default=None,
+        help="Optional manual slice start time in seconds (overrides automatic note slicing).",
+    )
+    parser.add_argument(
+        "--slice-duration",
+        type=float,
+        default=None,
+        help="Optional manual slice duration in seconds (used with --start-sec, max 2.0s).",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default=None,
@@ -595,12 +641,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    shift_mode: PitchShiftMode = "none" if args.no_pitch_shift else args.pitch_shift_mode
     pipeline = InverseSynthPipeline(
         checkpoint_path=args.checkpoint,
         config_path=args.config,
         vst_path=args.vst_path,
         synth_backend=args.backend,
         pitch_backend=args.pitch_backend,
+        pitch_shift_mode=shift_mode,
         device=args.device,
         enable_synth_export=not args.no_vst,
         preset_index_path=args.preset_index,
@@ -613,6 +661,8 @@ def main(argv: list[str] | None = None) -> int:
         target=args.target,
         skip_separation=args.skip_separation,
         render_preview=not args.no_preview,
+        start_sec=args.start_sec,
+        slice_duration_sec=args.slice_duration,
     )
 
     print(f"Predicted {len(result.predicted_params)} Serum 2 parameters for '{result.input_path.name}'.")
@@ -625,6 +675,8 @@ def main(argv: list[str] | None = None) -> int:
             f"  Top Preset  : {top['preset_path']} "
             f"(score={top['score']:.4f}, blend={result.retrieval_blend})"
         )
+    if result.extracted_stem_wav_path is not None:
+        print(f"  Stage 1 Stem: {result.extracted_stem_wav_path}")
     if result.normalized_input_wav_path is not None:
         print(f"  Input 1-Shot: {result.normalized_input_wav_path}")
     if result.preview_wav_path is not None:
