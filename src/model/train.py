@@ -6,7 +6,7 @@ import argparse
 import random
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 import torch
@@ -36,7 +36,7 @@ def resolve_device(device_arg: str) -> torch.device:
 
 def _run_epoch(
     model: InverseSynthModel,
-    loader: DataLoader[dict[str, Any]],
+    loader: Iterable[dict[str, Any]],
     criterion: InverseSynthLoss,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
@@ -59,7 +59,9 @@ def _run_epoch(
     context = torch.enable_grad() if is_train else torch.no_grad()
     with context:
         for batch in loader:
-            audio = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
+            audio = batch["audio"].to(
+                device, dtype=torch.float32, non_blocking=(device.type == "cuda")
+            )
             targets = {
                 "continuous": batch["continuous"].to(
                     device, non_blocking=(device.type == "cuda")
@@ -131,7 +133,7 @@ def _save_checkpoint(
 @torch.no_grad()
 def _evaluate_per_param(
     model: InverseSynthModel,
-    loader: DataLoader[dict[str, Any]],
+    loader: Iterable[dict[str, Any]],
     config: SynthConfig,
     device: torch.device,
     is_mel: bool = False,
@@ -147,7 +149,9 @@ def _evaluate_per_param(
     cat_count = {p.name: 0 for p in cat_specs}
 
     for batch in loader:
-        audio = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
+        audio = batch["audio"].to(
+            device, dtype=torch.float32, non_blocking=(device.type == "cuda")
+        )
         preds = model(audio, is_mel=is_mel)
         b = int(audio.shape[0])
 
@@ -309,17 +313,20 @@ def train(
         persistent_workers = num_workers > 0
 
     pin_memory = dev.type == "cuda"
-    train_loader: DataLoader[dict[str, Any]] = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=loader_workers,
-        pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
-        drop_last=False,
-    )
-    val_loader: DataLoader[dict[str, Any]] | None = (
-        DataLoader(
+    train_loader: DataLoader[dict[str, Any]] | None = None
+    val_loader: DataLoader[dict[str, Any]] | None = None
+    if not isinstance(train_dataset, CachedMelDataset):
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=loader_workers,
+            pin_memory=pin_memory,
+            persistent_workers=persistent_workers,
+            drop_last=False,
+        )
+    if val_dataset is not None and not isinstance(val_dataset, CachedMelDataset):
+        val_loader = DataLoader(
             val_dataset,
             batch_size=batch_size,
             shuffle=False,
@@ -328,9 +335,6 @@ def train(
             persistent_workers=persistent_workers,
             drop_last=False,
         )
-        if val_dataset is not None
-        else None
-    )
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr, weight_decay=weight_decay
@@ -347,6 +351,7 @@ def train(
     best_path = ckpt_dir / "best.pt"
     last_path = ckpt_dir / "last.pt"
     history: list[dict[str, Any]] = []
+    batch_gen = torch.Generator().manual_seed(seed)
 
     print(
         f"Training InverseSynthModel on {dev} | "
@@ -359,9 +364,17 @@ def train(
     )
 
     for epoch in range(1, epochs + 1):
+        if isinstance(train_dataset, CachedMelDataset):
+            train_batches: Iterable[dict[str, Any]] = train_dataset.iter_batches(
+                batch_size=batch_size, shuffle=True, generator=batch_gen
+            )
+        else:
+            assert train_loader is not None
+            train_batches = train_loader
+
         train_metrics = _run_epoch(
             model=model,
-            loader=train_loader,
+            loader=train_batches,
             criterion=criterion,
             device=dev,
             optimizer=optimizer,
@@ -370,10 +383,17 @@ def train(
             amp_dtype=amp_dtype,
             is_mel=cache_mels,
         )
-        if val_loader is not None:
+        if val_dataset is not None:
+            if isinstance(val_dataset, CachedMelDataset):
+                val_batches: Iterable[dict[str, Any]] = val_dataset.iter_batches(
+                    batch_size=batch_size, shuffle=False
+                )
+            else:
+                assert val_loader is not None
+                val_batches = val_loader
             val_metrics = _run_epoch(
                 model=model,
-                loader=val_loader,
+                loader=val_batches,
                 criterion=criterion,
                 device=dev,
                 optimizer=None,
@@ -439,13 +459,21 @@ def train(
                 break
 
     per_param_metrics: dict[str, dict[str, float]] = {}
-    eval_loader = val_loader if val_loader is not None else train_loader
+    eval_dataset = val_dataset if val_dataset is not None else train_dataset
+    if isinstance(eval_dataset, CachedMelDataset):
+        eval_batches: Iterable[dict[str, Any]] = eval_dataset.iter_batches(
+            batch_size=batch_size, shuffle=False
+        )
+    else:
+        eval_loader = val_loader if val_loader is not None else train_loader
+        assert eval_loader is not None
+        eval_batches = eval_loader
     if best_path.exists():
         best_ckpt = torch.load(str(best_path), map_location=dev, weights_only=False)
         model.load_state_dict(best_ckpt["model_state_dict"])
     per_param_metrics = _evaluate_per_param(
         model=model,
-        loader=eval_loader,
+        loader=eval_batches,
         config=config,
         device=dev,
         is_mel=cache_mels,

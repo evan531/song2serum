@@ -20,7 +20,7 @@ import tarfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from tqdm import tqdm
@@ -191,6 +191,8 @@ def _run_generation_loop(
     shard_prefix: str = "shard",
     sample_id_prefix: str | None = None,
     show_progress: bool = True,
+    progress_interval: int = 0,
+    progress_callback: Callable[[int, int, int], None] | None = None,
 ) -> tuple[int, int, list[Path]]:
     """Core generation loop shared by single-process and multi-process workers."""
     rng = np.random.default_rng(seed)
@@ -284,6 +286,12 @@ def _run_generation_loop(
             remaining_for_preset -= 1
             if pbar is not None:
                 pbar.update(1)
+            if (
+                progress_callback is not None
+                and progress_interval > 0
+                and written % progress_interval == 0
+            ):
+                progress_callback(written, num_samples, skipped_silent)
 
         if pbar is not None:
             pbar.close()
@@ -294,6 +302,10 @@ def _run_generation_loop(
 
 def _worker_entry(worker_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Top-level spawn-safe worker entry point for parallel VST3 rendering."""
+    worker_id = int(worker_kwargs["worker_id"])
+    # Stagger parallel Serum 2 startups so Windows/VS Code don't lock up
+    time.sleep(worker_id * 0.4)
+
     config = SynthConfig.from_json(Path(worker_kwargs["config_path"]))
     host = SerumHost(
         vst_path=Path(worker_kwargs["vst_path"]),
@@ -302,15 +314,26 @@ def _worker_entry(worker_kwargs: dict[str, Any]) -> dict[str, Any]:
         plugin_name=worker_kwargs["plugin_name"],
     )
     seed_presets = [Path(p) for p in worker_kwargs["seed_presets"]]
-    worker_id = int(worker_kwargs["worker_id"])
+    target_samples = int(worker_kwargs["num_samples"])
 
     t0 = time.perf_counter()
+
+    def _log_progress(written_count: int, total_count: int, skipped_count: int) -> None:
+        dt = time.perf_counter() - t0
+        rate = written_count / max(dt, 1e-6)
+        eta_min = ((total_count - written_count) / max(rate, 1e-6)) / 60.0
+        print(
+            f"  [Worker {worker_id:02d}] {written_count}/{total_count} samples "
+            f"({rate:.1f} samples/s, skipped={skipped_count}, eta={eta_min:.1f}m)",
+            flush=True,
+        )
+
     written, skipped, shard_paths = _run_generation_loop(
         host=host,
         config=config,
         out_dir=Path(worker_kwargs["output_dir"]),
         seed_presets=seed_presets,
-        num_samples=int(worker_kwargs["num_samples"]),
+        num_samples=target_samples,
         samples_per_shard=int(worker_kwargs["samples_per_shard"]),
         mutations_per_preset=int(worker_kwargs["mutations_per_preset"]),
         domain_rand_prob=float(worker_kwargs["domain_rand_prob"]),
@@ -320,6 +343,8 @@ def _worker_entry(worker_kwargs: dict[str, Any]) -> dict[str, Any]:
         shard_prefix=f"shard_w{worker_id:02d}",
         sample_id_prefix=f"{config.instrument}_w{worker_id:02d}",
         show_progress=False,
+        progress_interval=250,
+        progress_callback=_log_progress,
     )
     elapsed = time.perf_counter() - t0
     return {
@@ -335,6 +360,7 @@ def _resolve_seed_presets(
     presets_dir: Path | str | None,
     config: SynthConfig,
     use_keyword_filter: bool,
+    backend: SynthBackend = "pedalboard",
 ) -> list[Path]:
     if presets_dir is None:
         return []
@@ -342,6 +368,29 @@ def _resolve_seed_presets(
     seed_presets = discover_presets(presets_dir, keywords=keywords)
     if not seed_presets and use_keyword_filter:
         seed_presets = discover_presets(presets_dir, keywords=None)
+
+    if backend == "pedalboard" and seed_presets:
+        native_exts = {".serumpreset", ".vstpreset"}
+        native_presets = [p for p in seed_presets if p.suffix.lower() in native_exts]
+        if native_presets:
+            fxp_skipped = sum(1 for p in seed_presets if p.suffix.lower() == ".fxp")
+            seed_presets = native_presets
+            print(
+                f"Seed presets ({backend}): using {len(seed_presets)} real "
+                f".SerumPreset/.vstpreset files (skipped {fxp_skipped} legacy .fxp files)."
+            )
+        elif use_keyword_filter:
+            # Keyword filter may have matched only legacy .fxp files while native presets exist elsewhere
+            all_presets = discover_presets(presets_dir, keywords=None)
+            all_native = [p for p in all_presets if p.suffix.lower() in native_exts]
+            if all_native:
+                fxp_skipped = sum(1 for p in all_presets if p.suffix.lower() == ".fxp")
+                seed_presets = all_native
+                print(
+                    f"Seed presets ({backend}): keyword filter matched no native presets; "
+                    f"using {len(seed_presets)} real .SerumPreset/.vstpreset files "
+                    f"(skipped {fxp_skipped} legacy .fxp files)."
+                )
     return seed_presets
 
 
@@ -388,7 +437,10 @@ def generate_sharded_dataset(
     """Generate a sharded FLAC + parameter dataset using a single Serum 2 host."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    seed_presets = _resolve_seed_presets(presets_dir, config, use_keyword_filter)
+    backend: SynthBackend = getattr(host, "backend", "pedalboard")
+    seed_presets = _resolve_seed_presets(
+        presets_dir, config, use_keyword_filter, backend=backend
+    )
 
     t0 = time.perf_counter()
     written, skipped_silent, shard_paths = _run_generation_loop(
@@ -450,7 +502,9 @@ def generate_sharded_dataset_parallel(
     config = SynthConfig.from_json(cfg_path)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    seed_presets = _resolve_seed_presets(presets_dir, config, use_keyword_filter)
+    seed_presets = _resolve_seed_presets(
+        presets_dir, config, use_keyword_filter, backend=backend
+    )
 
     num_workers = max(1, min(int(workers), num_samples))
     base_count = num_samples // num_workers

@@ -7,7 +7,7 @@ import random
 import tarfile
 from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Sequence
+from typing import TYPE_CHECKING, Any, BinaryIO, Iterator, Sequence
 
 import numpy as np
 import torch
@@ -338,3 +338,34 @@ class CachedMelDataset(Dataset[dict[str, Any]]):
             "categorical": {k: v[idx] for k, v in self.categorical.items()},
             "sample_id": self.sample_ids[idx],
         }
+
+    def iter_batches(
+        self,
+        batch_size: int,
+        shuffle: bool = True,
+        generator: torch.Generator | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield vectorized batches directly via one tensor slice per batch.
+
+        Eliminates per-sample Python `__getitem__` and `default_collate` overhead.
+        Keeps `audio` in its cached storage dtype (e.g. `float16`) so callers can
+        transfer compact tensors to GPU and cast to `float32` on device.
+        """
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size}")
+        n = len(self)
+        if n == 0:
+            return
+
+        perm = (
+            torch.randperm(n, generator=generator)
+            if shuffle
+            else torch.arange(n, dtype=torch.long)
+        )
+        for start in range(0, n, batch_size):
+            idx = perm[start : start + batch_size]
+            yield {
+                "audio": self.mels[idx],
+                "continuous": self.continuous[idx],
+                "categorical": {k: v[idx] for k, v in self.categorical.items()},
+            }
