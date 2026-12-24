@@ -144,6 +144,7 @@ class SynthConfig:
     audio_contract: AudioContract
     parameters: tuple[ParamSpec, ...]
     preset_filter_keywords: tuple[str, ...] = field(default_factory=tuple)
+    preset_exclude_keywords: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def continuous_params(self) -> tuple[ParamSpec, ...]:
@@ -182,6 +183,7 @@ class SynthConfig:
                 "midi_velocity": self.audio_contract.midi_velocity,
             },
             "preset_filter_keywords": list(self.preset_filter_keywords),
+            "preset_exclude_keywords": list(self.preset_exclude_keywords),
             "parameters": [
                 {
                     "name": p.name,
@@ -246,5 +248,8 @@ class SynthConfig:
             parameters=tuple(params),
             preset_filter_keywords=tuple(
                 str(k).lower() for k in raw.get("preset_filter_keywords", [])
+            ),
+            preset_exclude_keywords=tuple(
+                str(k).lower() for k in raw.get("preset_exclude_keywords", [])
             ),
         )

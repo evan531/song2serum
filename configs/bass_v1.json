@@ -20,7 +20,24 @@
     "808",
     "donk",
     "neuro",
-    "acid"
+    "acid",
+    "riddim"
+  ],
+  "preset_exclude_keywords": [
+    "sfx",
+    "riser",
+    "sweep",
+    "impact",
+    "downlifter",
+    "uplifter",
+    "foley",
+    "drum",
+    "kick",
+    "snare",
+    "hat",
+    "perc",
+    "vocal",
+    "vox"
   ],
   "parameters": [
     {

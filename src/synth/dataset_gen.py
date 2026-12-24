@@ -365,9 +365,14 @@ def _resolve_seed_presets(
     if presets_dir is None:
         return []
     keywords = config.preset_filter_keywords if use_keyword_filter else None
-    seed_presets = discover_presets(presets_dir, keywords=keywords)
+    exclude_keywords = config.preset_exclude_keywords if use_keyword_filter else None
+    seed_presets = discover_presets(
+        presets_dir, keywords=keywords, exclude_keywords=exclude_keywords
+    )
     if not seed_presets and use_keyword_filter:
-        seed_presets = discover_presets(presets_dir, keywords=None)
+        seed_presets = discover_presets(
+            presets_dir, keywords=None, exclude_keywords=exclude_keywords
+        )
 
     if backend == "pedalboard" and seed_presets:
         native_exts = {".serumpreset", ".vstpreset"}

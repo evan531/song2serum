@@ -586,6 +586,31 @@ class InverseSynthPipeline:
                     preview_audio,
                     self.config.audio_contract.sample_rate,
                 )
+                # Also render alternative Top-2 / Top-3 candidate previews for quick A/B auditioning
+                for alt_match in matches[1:]:
+                    if not alt_match.preset_path.exists():
+                        continue
+                    if host.load_preset(alt_match.preset_path):
+                        if predicted_params and self.retrieval_blend > 0.0:
+                            alt_base = host.get_schema_params(self.config)
+                            alt_params = self._blend_params(
+                                base_params=alt_base,
+                                predicted_params=predicted_params,
+                                blend=self.retrieval_blend,
+                            )
+                            host.set_schema_params(self.config, alt_params)
+                        alt_audio = host.render_note(
+                            contract=self.config.audio_contract,
+                            normalize=True,
+                        )
+                        alt_wav = out_path.with_name(
+                            f"{out_path.stem}_preview_rank{alt_match.rank}.wav"
+                        )
+                        _write_wav(
+                            alt_wav,
+                            alt_audio,
+                            self.config.audio_contract.sample_rate,
+                        )
         else:
             payload = {
                 "instrument": self.config.instrument,
@@ -767,11 +792,11 @@ def main(argv: list[str] | None = None) -> int:
     if result.preset_path is not None:
         print(f"  VST Preset  : {result.preset_path}")
     if result.retrieved_presets:
-        top = result.retrieved_presets[0]
-        print(
-            f"  Top Preset  : {top['preset_path']} "
-            f"(score={top['score']:.4f}, blend={result.retrieval_blend})"
-        )
+        for item in result.retrieved_presets:
+            print(
+                f"  Rank {item['rank']} Preset: {Path(item['preset_path']).name} "
+                f"(score={item['score']:.4f}, blend={result.retrieval_blend})"
+            )
     if result.extracted_stem_wav_path is not None:
         print(f"  Stage 1 Stem: {result.extracted_stem_wav_path}")
     if result.normalized_input_wav_path is not None:

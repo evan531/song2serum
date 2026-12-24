@@ -34,6 +34,7 @@ def _normalize_param_key(name: str) -> str:
 def discover_presets(
     presets_dir: Path | str,
     keywords: Sequence[str] | None = None,
+    exclude_keywords: Sequence[str] | None = None,
 ) -> list[Path]:
     """Recursively discover `.SerumPreset` and `.fxp` files under `presets_dir`.
 
@@ -42,22 +43,26 @@ def discover_presets(
         keywords: Optional case-insensitive substrings to match against the
             relative file path/name (e.g., `["bass", "sub", "reese", "808"]`).
             If empty or None, all discovered presets are returned.
+        exclude_keywords: Optional case-insensitive substrings to exclude
+            (e.g., `["sfx", "riser", "sweep", "drum", "vocal"]`).
     """
     root = Path(presets_dir)
     if not root.exists():
         return []
 
     kw_lower = [k.lower().strip() for k in (keywords or []) if k and k.strip()]
+    excl_lower = [k.lower().strip() for k in (exclude_keywords or []) if k and k.strip()]
     matched: list[Path] = []
     for path in root.rglob("*"):
         if not path.is_file():
             continue
         if path.suffix.lower() not in PRESET_EXTENSIONS:
             continue
-        if kw_lower:
-            rel_str = str(path.relative_to(root)).lower()
-            if not any(kw in rel_str for kw in kw_lower):
-                continue
+        rel_str = str(path.relative_to(root)).lower()
+        if excl_lower and any(ex in rel_str for ex in excl_lower):
+            continue
+        if kw_lower and not any(kw in rel_str for kw in kw_lower):
+            continue
         matched.append(path)
 
     matched.sort(key=lambda p: str(p).lower())

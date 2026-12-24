@@ -511,7 +511,10 @@ def build_preset_index(
 
     resolved_presets_dir = Path(presets_dir) if presets_dir is not None else env.presets_dir
     keywords = cfg.preset_filter_keywords if use_keyword_filter else None
-    all_presets = discover_presets(resolved_presets_dir, keywords=keywords)
+    exclude_keywords = cfg.preset_exclude_keywords if use_keyword_filter else None
+    all_presets = discover_presets(
+        resolved_presets_dir, keywords=keywords, exclude_keywords=exclude_keywords
+    )
 
     # Pre-skip legacy .fxp files when using pedalboard + Serum 2 so worker splits are even
     skipped_load = 0

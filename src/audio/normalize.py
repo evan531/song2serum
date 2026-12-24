@@ -328,13 +328,18 @@ class BassOneShotNormalizer:
         return DryOneShot(audio=validated, sample_rate=sr, metadata=metadata)
 
     def _find_best_onset_window(self, mono: np.ndarray, sr: int) -> tuple[int, int]:
-        """Find a full `contract.duration_sec` window snapped to a strong bass hit onset."""
+        """Isolate ONE clean bass hit (onset -> energy valley / next onset, up to 2.0s).
+
+        On fast rhythmic drops (riddim/dubstep/house), this extracts a single bass hit
+        (~0.3s-0.8s) instead of grabbing 4-5 consecutive hits. On sustained basses
+        (Reese/808/sub), it keeps the full sustained note up to 2.0s.
+        """
         n = len(mono)
-        win = min(n, self.contract.num_samples)
-        if n <= win:
+        max_win = min(n, self.contract.num_samples)
+        if n <= int(0.4 * sr):
             return 0, n
 
-        # Compute short-time RMS envelope (10ms hop, 25ms frame)
+        # Short-time RMS envelope (10ms hop, 25ms frame)
         hop = max(1, int(0.010 * sr))
         frame = max(hop, int(0.025 * sr))
         num_frames = max(1, 1 + (n - frame) // hop)
@@ -345,35 +350,80 @@ class BassOneShotNormalizer:
 
         max_rms = float(np.max(rms))
         if max_rms < 1e-6:
-            return 0, win
+            return 0, max_win
 
         # Positive energy flux highlights note attacks/onsets
         flux = np.maximum(0.0, np.diff(rms, prepend=0.0))
-        max_start_idx = n - win
-        max_start_frame = min(num_frames - 1, max_start_idx // hop)
+        max_flux = float(np.max(flux))
+        min_hit_frames = max(1, int(0.22 / 0.010))   # >= 220ms
+        max_hit_frames = max(min_hit_frames, max_win // hop)
 
-        # Find the loudest valid full-length 2.0s window first
-        win_frames = max(1, win // hop)
-        best_win_frame = 0
-        best_win_energy = -1.0
-        for f_idx in range(0, max_start_frame + 1, 5):
-            e = float(np.mean(rms[f_idx : f_idx + win_frames] ** 2))
-            if e > best_win_energy:
-                best_win_energy = e
-                best_win_frame = f_idx
+        # Collect strong onset peaks (local maxima in flux with loud audio right after)
+        onsets: list[int] = []
+        if max_flux > 1e-6:
+            flux_thresh = 0.20 * max_flux
+            for i in range(num_frames):
+                if flux[i] < flux_thresh:
+                    continue
+                lo = max(0, i - 3)
+                hi = min(num_frames, i + 4)
+                if flux[i] < float(np.max(flux[lo:hi])):
+                    continue
+                after_hi = min(num_frames, i + 12)
+                if float(np.max(rms[i:after_hi])) < 0.40 * max_rms:
+                    continue
+                if not onsets or (i - onsets[-1]) >= 12:  # >= 120ms apart
+                    onsets.append(i)
 
-        # Snap to the strongest nearby attack onset inside the first 0.5s of that loud window
-        search_end = min(max_start_frame + 1, best_win_frame + int(0.50 / 0.010))
-        search_start = max(0, best_win_frame - int(0.15 / 0.010))
-        onset_candidates = flux[search_start:search_end]
-        if onset_candidates.size > 0 and float(np.max(onset_candidates)) > 0.05 * max_rms:
-            best_onset_frame = search_start + int(np.argmax(onset_candidates))
-        else:
-            best_onset_frame = best_win_frame
+        if not onsets:
+            # Fallback: start at the first frame reaching 40% of peak RMS
+            above = np.flatnonzero(rms >= 0.40 * max_rms)
+            onsets = [int(above[0])] if above.size else [0]
 
-        # Back up 5ms before peak flux to preserve transient attack
-        start_idx = max(0, min(best_onset_frame * hop - int(0.005 * sr), max_start_idx))
-        return start_idx, start_idx + win
+        best_span: tuple[int, int] | None = None
+        best_score = -1.0
+
+        for idx_pos, o in enumerate(onsets):
+            end_limit = min(num_frames, o + max_hit_frames)
+            if end_limit - o < min_hit_frames:
+                continue
+
+            # Determine where this single hit ends (next onset OR clear energy valley)
+            next_onset = onsets[idx_pos + 1] if (idx_pos + 1) < len(onsets) else end_limit
+            hit_end = min(end_limit, next_onset)
+
+            # Look for an earlier energy dip (<18% of this hit's peak) after at least 220ms
+            peak_in_hit = float(np.max(rms[o : min(hit_end, o + 25)]))
+            valley_thresh = 0.18 * peak_in_hit
+            for f in range(o + min_hit_frames, hit_end):
+                if rms[f] < valley_thresh:
+                    hit_end = min(hit_end, f + 4)  # include tiny 40ms tail
+                    break
+
+            # If a clear next onset truncated right on top of the hit, back off 15ms
+            if hit_end == next_onset and (hit_end - o) > min_hit_frames + 2:
+                hit_end -= 2
+
+            dur_frames = hit_end - o
+            if dur_frames < min_hit_frames:
+                continue
+
+            hit_rms = float(np.sqrt(np.mean(rms[o:hit_end] ** 2) + 1e-12))
+            # Prefer loud, clean hits of solid length (capped at 1.2s so rhythmic hits compete cleanly)
+            score = (hit_rms ** 2) * min(dur_frames * 0.010, 1.2)
+            if score > best_score:
+                best_score = score
+                best_span = (o, hit_end)
+
+        if best_span is None:
+            o = onsets[0]
+            start_idx = max(0, o * hop - int(0.005 * sr))
+            return start_idx, min(n, start_idx + max_win)
+
+        o_start, o_end = best_span
+        start_idx = max(0, o_start * hop - int(0.005 * sr))
+        end_idx = min(n, o_end * hop, start_idx + max_win)
+        return start_idx, end_idx
 
     def _detect_best_note(self, mono: np.ndarray, sr: int) -> _DetectedNote:
         order: list[str]
