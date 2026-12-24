@@ -190,6 +190,7 @@ class PipelineResult:
     normalization_metadata: dict[str, Any] = field(default_factory=dict)
     retrieved_presets: list[dict[str, Any]] = field(default_factory=list)
     retrieval_blend: float | None = None
+    refinement_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class InverseSynthPipeline:
@@ -214,12 +215,14 @@ class InverseSynthPipeline:
         retrieval_blend: float = 0.5,
         retrieval_top_k: int = 3,
         clap_embedder: ClapAudioEmbedder | None = None,
+        refine_steps: int = 0,
     ) -> None:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.vst_path = Path(vst_path) if vst_path is not None else None
         self.synth_backend: SynthBackend = synth_backend
         self.enable_synth_export = enable_synth_export
+        self.refine_steps = max(0, int(refine_steps))
         self.preset_index_path = (
             Path(preset_index_path) if preset_index_path is not None else None
         )
@@ -533,6 +536,7 @@ class InverseSynthPipeline:
         preview_wav_path: Path | None = None
         final_params: dict[str, float] = predicted_params
         applied_base_preset: str | None = None
+        refinement_metadata: dict[str, Any] = {}
         export_metadata: dict[str, Any] = {
             "source_audio": str(in_path),
             "target": target,
@@ -551,7 +555,45 @@ class InverseSynthPipeline:
 
         if self.enable_synth_export:
             host = self._get_synth_host()
-            if matches and matches[0].preset_path.exists():
+            if self.refine_steps > 0:
+                from src.synth.refine import refine_preset_audio
+
+                candidate_presets = [
+                    m.preset_path for m in matches if m.preset_path.exists()
+                ] or None
+                ref_res = refine_preset_audio(
+                    host=host,
+                    config=self.config,
+                    target_audio=one_shot.audio,
+                    initial_params=final_params if not candidate_presets else None,
+                    candidate_presets=candidate_presets,
+                    neural_params=predicted_params or None,
+                    blend=self.retrieval_blend,
+                    steps=self.refine_steps,
+                )
+                final_params = ref_res.best_params
+                best_preset = (
+                    Path(ref_res.best_preset_path)
+                    if ref_res.best_preset_path is not None
+                    else None
+                )
+                if best_preset is not None:
+                    if best_preset.exists():
+                        host.load_preset(best_preset)
+                    applied_base_preset = str(best_preset)
+                    export_metadata["applied_base_preset"] = applied_base_preset
+                refinement_metadata = {
+                    "initial_loss": round(float(ref_res.initial_loss), 6),
+                    "final_loss": round(float(ref_res.final_loss), 6),
+                    "improvement_pct": round(float(ref_res.improvement_pct), 2),
+                    "steps_run": int(ref_res.steps_run),
+                    "accepted_steps": int(ref_res.accepted_steps),
+                    "selected_preset": (
+                        str(best_preset) if best_preset is not None else None
+                    ),
+                }
+                export_metadata["refinement"] = refinement_metadata
+            elif matches and matches[0].preset_path.exists():
                 top_match = matches[0]
                 if host.load_preset(top_match.preset_path):
                     base_params = host.get_schema_params(self.config)
@@ -636,6 +678,7 @@ class InverseSynthPipeline:
             normalization_metadata=dict(one_shot.metadata),
             retrieved_presets=retrieved_presets,
             retrieval_blend=self.retrieval_blend if self.preset_index is not None else None,
+            refinement_metadata=refinement_metadata,
         )
 
 
@@ -756,6 +799,12 @@ def main(argv: list[str] | None = None) -> int:
         default=3,
         help="Number of top matching presets to retrieve from the preset index (default: 3).",
     )
+    parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=0,
+        help="Closed-loop Serum-in-the-Loop spectral refinement steps (e.g. 60-100; default: 0/disabled).",
+    )
     args = parser.parse_args(argv)
 
     if args.checkpoint is None and args.preset_index is None:
@@ -776,6 +825,7 @@ def main(argv: list[str] | None = None) -> int:
         preset_index_path=args.preset_index,
         retrieval_blend=args.blend,
         retrieval_top_k=args.top_k,
+        refine_steps=args.refine_steps,
     )
     result = pipeline.run(
         audio_path=args.input,
@@ -797,6 +847,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"  Rank {item['rank']} Preset: {Path(item['preset_path']).name} "
                 f"(score={item['score']:.4f}, blend={result.retrieval_blend})"
             )
+    if result.refinement_metadata:
+        rm = result.refinement_metadata
+        selected = rm.get("selected_preset")
+        selected_str = f", preset={Path(selected).name}" if selected else ""
+        print(
+            f"  Refinement  : loss {rm['initial_loss']:.4f} -> {rm['final_loss']:.4f} "
+            f"({rm['improvement_pct']:.1f}% improved, "
+            f"{rm['accepted_steps']}/{rm['steps_run']} accepted{selected_str})"
+        )
     if result.extracted_stem_wav_path is not None:
         print(f"  Stage 1 Stem: {result.extracted_stem_wav_path}")
     if result.normalized_input_wav_path is not None:

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfiltfilt
 
 from src.config import AudioContract
 
@@ -339,18 +339,34 @@ class BassOneShotNormalizer:
         if n <= int(0.4 * sr):
             return 0, n
 
-        # Short-time RMS envelope (10ms hop, 25ms frame)
+        # Low-pass filter (<250 Hz) to measure true low-bass energy alongside full-band RMS
+        if n >= 32 and 250.0 < 0.5 * sr:
+            sos = butter(4, 250.0 / (0.5 * sr), btype="low", output="sos")
+            bass_mono = sosfiltfilt(sos, np.asarray(mono, dtype=np.float64)).astype(np.float32)
+            if not np.all(np.isfinite(bass_mono)):
+                bass_mono = mono
+        else:
+            bass_mono = mono
+
+        # Short-time full-band and low-bass RMS envelopes (10ms hop, 25ms frame)
         hop = max(1, int(0.010 * sr))
         frame = max(hop, int(0.025 * sr))
         num_frames = max(1, 1 + (n - frame) // hop)
         rms = np.empty(num_frames, dtype=np.float32)
+        bass_rms = np.empty(num_frames, dtype=np.float32)
         for i in range(num_frames):
-            seg = mono[i * hop : i * hop + frame]
+            start_f = i * hop
+            end_f = start_f + frame
+            seg = mono[start_f:end_f]
             rms[i] = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+            bseg = bass_mono[start_f:end_f]
+            bass_rms[i] = float(np.sqrt(np.mean(bseg * bseg) + 1e-12))
 
         max_rms = float(np.max(rms))
         if max_rms < 1e-6:
             return 0, max_win
+        max_bass_rms = float(np.max(bass_rms))
+        has_low_bass = max_bass_rms > 0.05 * max_rms
 
         # Positive energy flux highlights note attacks/onsets
         flux = np.maximum(0.0, np.diff(rms, prepend=0.0))
@@ -372,12 +388,41 @@ class BassOneShotNormalizer:
                 after_hi = min(num_frames, i + 12)
                 if float(np.max(rms[i:after_hi])) < 0.40 * max_rms:
                     continue
+                if has_low_bass and float(np.max(bass_rms[i:after_hi])) < 0.30 * max_bass_rms:
+                    continue
                 if not onsets or (i - onsets[-1]) >= 12:  # >= 120ms apart
                     onsets.append(i)
 
+        if not onsets and has_low_bass:
+            bass_flux = np.maximum(0.0, np.diff(bass_rms, prepend=0.0))
+            max_bass_flux = float(np.max(bass_flux))
+            if max_bass_flux > 1e-6:
+                bflux_thresh = 0.20 * max_bass_flux
+                for i in range(num_frames):
+                    if bass_flux[i] < bflux_thresh:
+                        continue
+                    lo = max(0, i - 3)
+                    hi = min(num_frames, i + 4)
+                    if bass_flux[i] < float(np.max(bass_flux[lo:hi])):
+                        continue
+                    after_hi = min(num_frames, i + 12)
+                    if float(np.max(bass_rms[i:after_hi])) < 0.30 * max_bass_rms:
+                        continue
+                    if not onsets or (i - onsets[-1]) >= 12:  # >= 120ms apart
+                        onsets.append(i)
+
         if not onsets:
-            # Fallback: start at the first frame reaching 40% of peak RMS
-            above = np.flatnonzero(rms >= 0.40 * max_rms)
+            # Fallback: start at the first frame reaching 40% of peak RMS (and 30% of peak bass RMS)
+            if has_low_bass:
+                above = np.flatnonzero(
+                    (rms >= 0.40 * max_rms) & (bass_rms >= 0.30 * max_bass_rms)
+                )
+                if not above.size:
+                    above = np.flatnonzero(bass_rms >= 0.30 * max_bass_rms)
+            else:
+                above = np.flatnonzero(rms >= 0.40 * max_rms)
+            if not above.size:
+                above = np.flatnonzero(rms >= 0.40 * max_rms)
             onsets = [int(above[0])] if above.size else [0]
 
         best_span: tuple[int, int] | None = None
@@ -409,8 +454,13 @@ class BassOneShotNormalizer:
                 continue
 
             hit_rms = float(np.sqrt(np.mean(rms[o:hit_end] ** 2) + 1e-12))
-            # Prefer loud, clean hits of solid length (capped at 1.2s so rhythmic hits compete cleanly)
-            score = (hit_rms ** 2) * min(dur_frames * 0.010, 1.2)
+            hit_bass_rms = float(np.sqrt(np.mean(bass_rms[o:hit_end] ** 2) + 1e-12))
+            dur_sec = dur_frames * 0.010
+            # Prefer loud, clean hits with strong <250Hz bass weight (capped at 1.2s so rhythmic hits compete cleanly)
+            if has_low_bass:
+                score = (hit_bass_rms ** 2) * hit_rms * min(dur_sec, 1.2)
+            else:
+                score = (hit_rms ** 2) * min(dur_sec, 1.2)
             if score > best_score:
                 best_score = score
                 best_span = (o, hit_end)
