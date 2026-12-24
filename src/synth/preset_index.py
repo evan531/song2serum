@@ -27,10 +27,11 @@ import torch
 
 from src.audio.normalize import peak_normalize
 from src.config import AudioContract, DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
+from src.model.acoustic_encoder import AcousticAudioEmbedder
 from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import SerumHost, SynthBackend, discover_presets
 
-EmbedderType = Literal["synth", "clap"]
+EmbedderType = Literal["synth", "clap", "acoustic"]
 
 
 @dataclass(frozen=True)
@@ -208,6 +209,75 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
     preset_paths = [Path(p) for p in payload["preset_paths"]]
     min_rms = float(payload["min_rms"])
 
+    if embedder == "acoustic":
+        contract = _contract_from_dict(payload["audio_contract"])
+        host = SerumHost(
+            vst_path=Path(payload["vst_path"]),
+            sample_rate=contract.sample_rate,
+            backend=payload["backend"],
+            plugin_name=payload["plugin_name"],
+        )
+        ac_embedder = AcousticAudioEmbedder(
+            sample_rate=contract.sample_rate,
+            duration_sec=contract.duration_sec,
+        )
+
+        indexed_paths: list[str] = []
+        embeddings_list: list[np.ndarray] = []
+        skipped_load = 0
+        skipped_invalid = 0
+        skipped_silent = 0
+
+        t0 = time.perf_counter()
+        for idx, preset_path in enumerate(preset_paths, start=1):
+            try:
+                loaded_ok = host.load_preset(preset_path)
+            except Exception:
+                loaded_ok = False
+            if not loaded_ok:
+                skipped_load += 1
+                continue
+
+            audio = host.render_note(contract=contract, normalize=False)
+            if not np.all(np.isfinite(audio)):
+                skipped_invalid += 1
+                continue
+
+            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+            if rms < min_rms:
+                skipped_silent += 1
+                continue
+
+            audio, _ = peak_normalize(audio, target_peak=0.99)
+            emb = ac_embedder.encode([audio], sample_rate=contract.sample_rate)[0]
+            indexed_paths.append(str(preset_path))
+            embeddings_list.append(emb)
+
+            if idx % 50 == 0:
+                elapsed = time.perf_counter() - t0
+                rate = idx / max(elapsed, 1e-6)
+                print(
+                    f"  [Worker {worker_id:02d}] {idx}/{len(preset_paths)} presets "
+                    f"({rate:.1f}/s)",
+                    flush=True,
+                )
+
+        elapsed = time.perf_counter() - t0
+        emb_arr = (
+            np.stack(embeddings_list, axis=0).astype(np.float32)
+            if embeddings_list
+            else np.empty((0, 0), dtype=np.float32)
+        )
+        return {
+            "worker_id": worker_id,
+            "indexed_paths": indexed_paths,
+            "embeddings": emb_arr,
+            "skipped_load": skipped_load,
+            "skipped_invalid": skipped_invalid,
+            "skipped_silent": skipped_silent,
+            "elapsed_sec": elapsed,
+        }
+
     if embedder == "clap":
         contract = _contract_from_dict(payload["audio_contract"])
         host = SerumHost(
@@ -382,8 +452,10 @@ def build_preset_index(
     clap_embedder: ClapAudioEmbedder | None = None,
 ) -> PresetIndex:
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
-    if embedder not in ("synth", "clap"):
-        raise ValueError(f"Unsupported embedder '{embedder}'. Expected 'synth' or 'clap'.")
+    if embedder not in ("synth", "clap", "acoustic"):
+        raise ValueError(
+            f"Unsupported embedder '{embedder}'. Expected 'acoustic', 'clap', or 'synth'."
+        )
 
     t_start = time.perf_counter()
     env = EnvSettings.from_env()
@@ -391,6 +463,7 @@ def build_preset_index(
 
     loaded_model: Any | None = None
     active_clap: ClapAudioEmbedder | None = None
+    active_acoustic: AcousticAudioEmbedder | None = None
 
     if embedder == "synth":
         from src.pipeline import load_inverse_synth_checkpoint
@@ -425,10 +498,16 @@ def build_preset_index(
             cfg = SynthConfig.from_json(config_path)
         else:
             cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
-        active_clap = clap_embedder or ClapAudioEmbedder(
-            model_id=clap_model_id,
-            device=resolved_device,
-        )
+        if embedder == "clap":
+            active_clap = clap_embedder or ClapAudioEmbedder(
+                model_id=clap_model_id,
+                device=resolved_device,
+            )
+        else:
+            active_acoustic = AcousticAudioEmbedder(
+                sample_rate=cfg.audio_contract.sample_rate,
+                duration_sec=cfg.audio_contract.duration_sec,
+            )
 
     resolved_presets_dir = Path(presets_dir) if presets_dir is not None else env.presets_dir
     keywords = cfg.preset_filter_keywords if use_keyword_filter else None
@@ -534,6 +613,57 @@ def build_preset_index(
         else:
             embeddings_arr = np.empty((0, 0), dtype=np.float32)
 
+    # Parallel path for acoustic embedder (lightweight per-worker CPU encoding, zero extra RAM)
+    elif embedder == "acoustic" and workers > 1 and host is None and len(presets) >= 2:
+        num_workers = max(1, min(int(workers), len(presets)))
+        print(
+            f"Indexing {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"(embedder='acoustic')..."
+        )
+        ctx = multiprocessing.get_context("spawn")
+        per_worker_results = []
+        contract_dict = _contract_to_dict(cfg.audio_contract)
+        with ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx) as pool:
+            futures = []
+            for w_idx in range(num_workers):
+                slice_paths = presets[w_idx::num_workers]
+                payload = {
+                    "embedder": "acoustic",
+                    "worker_id": w_idx,
+                    "preset_paths": [str(p) for p in slice_paths],
+                    "audio_contract": contract_dict,
+                    "vst_path": str(resolved_vst),
+                    "plugin_name": resolved_plugin_name,
+                    "backend": backend,
+                    "min_rms": min_rms,
+                }
+                futures.append(pool.submit(_index_worker_entry, payload))
+
+            for fut in as_completed(futures):
+                res = fut.result()
+                per_worker_results.append(res)
+                rate = len(res["indexed_paths"]) / max(res["elapsed_sec"], 1e-6)
+                print(
+                    f"  Worker {res['worker_id']:02d} done: {len(res['indexed_paths'])} indexed "
+                    f"in {res['elapsed_sec']:.1f}s ({rate:.1f}/s)"
+                )
+
+        per_worker_results.sort(key=lambda r: r["worker_id"])
+        embeddings_chunks = []
+        for res in per_worker_results:
+            skipped_load += int(res["skipped_load"])
+            skipped_invalid += int(res["skipped_invalid"])
+            skipped_silent += int(res["skipped_silent"])
+            if res["indexed_paths"]:
+                indexed_paths.extend(res["indexed_paths"])
+                embeddings_chunks.append(res["embeddings"])
+
+        embeddings_arr = (
+            np.concatenate(embeddings_chunks, axis=0).astype(np.float32)
+            if embeddings_chunks
+            else np.empty((0, 0), dtype=np.float32)
+        )
+
     # Parallel path for synth encoder when workers > 1 and no pre-constructed host/model was injected
     elif embedder == "synth" and workers > 1 and host is None and model is None and len(presets) >= 2:
         num_workers = max(1, min(int(workers), len(presets)))
@@ -605,6 +735,11 @@ def build_preset_index(
             iterator = presets
 
         def _encode_pending(audios: list[np.ndarray]) -> np.ndarray:
+            if embedder == "acoustic":
+                assert active_acoustic is not None
+                return active_acoustic.encode(
+                    audios, sample_rate=cfg.audio_contract.sample_rate
+                )
             if embedder == "clap":
                 assert active_clap is not None
                 return active_clap.encode(
@@ -711,9 +846,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--embedder",
-        choices=["clap", "synth"],
-        default="synth",
-        help="Audio embedding backend: 'synth' (default, InverseSynthModel encoder) or 'clap' (pretrained LAION-CLAP).",
+        choices=["acoustic", "clap", "synth"],
+        default="acoustic",
+        help="Audio embedding backend: 'acoustic' (default, direct spectral+envelope), 'clap' (LAION-CLAP), or 'synth' (InverseSynthModel).",
     )
     parser.add_argument(
         "--clap-model",

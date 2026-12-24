@@ -38,6 +38,7 @@ from src.config import (
 )
 from src.extractors.base import StemExtractor
 from src.extractors.demucs_bass import DemucsBassExtractor, load_audio_file
+from src.model.acoustic_encoder import AcousticAudioEmbedder
 from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import SerumHost, SynthBackend
 from src.synth.preset_index import PresetIndex, PresetMatch
@@ -232,10 +233,11 @@ class InverseSynthPipeline:
             else None
         )
         self._clap_embedder: ClapAudioEmbedder | None = clap_embedder
+        self._acoustic_embedder: AcousticAudioEmbedder | None = None
 
-        pure_clap_retrieval = (
+        pure_external_retrieval = (
             self.preset_index is not None
-            and self._preset_index_embedder == "clap"
+            and self._preset_index_embedder in ("clap", "acoustic")
             and self.retrieval_blend == 0.0
         )
 
@@ -258,7 +260,7 @@ class InverseSynthPipeline:
                 explicit_config=config,
                 explicit_config_path=Path(config_path) if config_path is not None else None,
             )
-        elif pure_clap_retrieval:
+        elif pure_external_retrieval:
             self.model = None
             if config is not None:
                 self.config = config
@@ -267,10 +269,10 @@ class InverseSynthPipeline:
             else:
                 self.config = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
         else:
-            if self.preset_index is not None and self._preset_index_embedder == "clap":
+            if self.preset_index is not None and self._preset_index_embedder in ("clap", "acoustic"):
                 raise ValueError(
                     "Either `checkpoint_path` or a pre-built `model` must be provided when "
-                    "`retrieval_blend > 0.0` (pass `retrieval_blend=0.0` for pure CLAP preset "
+                    "`retrieval_blend > 0.0` (pass `retrieval_blend=0.0` for pure preset "
                     "retrieval without a synth checkpoint)."
                 )
             raise ValueError(
@@ -284,6 +286,14 @@ class InverseSynthPipeline:
             pitch_shift_mode=pitch_shift_mode,
         )
         self._synth_host: SerumHost | None = synth_host
+
+    def _get_acoustic_embedder(self) -> AcousticAudioEmbedder:
+        if self._acoustic_embedder is None:
+            self._acoustic_embedder = AcousticAudioEmbedder(
+                sample_rate=self.config.audio_contract.sample_rate,
+                duration_sec=self.config.audio_contract.duration_sec,
+            )
+        return self._acoustic_embedder
 
     def _get_clap_embedder(self) -> ClapAudioEmbedder:
         if self._clap_embedder is None:
@@ -446,6 +456,11 @@ class InverseSynthPipeline:
             embedding = clap_embedder.encode(
                 [one_shot.audio], sample_rate=one_shot.sample_rate
             )[0]
+        elif self.preset_index is not None and index_embedder == "acoustic":
+            acoustic_embedder = self._get_acoustic_embedder()
+            embedding = acoustic_embedder.encode(
+                [one_shot.audio], sample_rate=one_shot.sample_rate
+            )[0]
 
         if self.model is not None:
             audio_tensor = (
@@ -454,7 +469,7 @@ class InverseSynthPipeline:
                 .to(self.device)
             )
             with torch.no_grad():
-                if self.preset_index is not None and index_embedder != "clap":
+                if self.preset_index is not None and index_embedder not in ("clap", "acoustic"):
                     out = self.model(audio_tensor)
                     if isinstance(out, dict) and "embedding" in out:
                         embedding = out["embedding"][0]

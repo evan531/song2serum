@@ -601,6 +601,70 @@ def test_clap_embedder_and_pure_clap_pipeline(tmp_path: Path) -> None:
     assert res.retrieved_presets[0]["score"] == pytest.approx(1.0, abs=1e-4)
 
 
+def test_acoustic_embedder_separates_bass_timbres(tmp_path: Path) -> None:
+    from src.model.acoustic_encoder import AcousticAudioEmbedder
+
+    sr = 44100
+    t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+
+    # Sustained dark sub-bass (65.4 Hz sine)
+    sub_a = (0.9 * np.sin(2.0 * np.pi * 65.41 * t)).astype(np.float32)
+    # Slightly delayed sub-bass (50 ms leading silence + tiny 2nd harmonic)
+    sub_b = np.zeros_like(sub_a)
+    shift = int(0.05 * sr)
+    sub_b[shift:] = (
+        0.9 * np.sin(2.0 * np.pi * 65.41 * t[:-shift])
+        + 0.08 * np.sin(4.0 * np.pi * 65.41 * t[:-shift])
+    ).astype(np.float32)
+    # Short bright sawtooth pluck (rich harmonics + fast exponential decay)
+    saw = (2.0 * ((65.41 * t) % 1.0) - 1.0).astype(np.float32)
+    bright_pluck = (saw * np.exp(-t * 10.0)).astype(np.float32)
+
+    embedder = AcousticAudioEmbedder(sample_rate=sr, duration_sec=2.0)
+    embs = embedder.encode([sub_a, sub_b, bright_pluck], sample_rate=sr)
+    assert embs.shape[0] == 3
+    assert embs.dtype == np.float32
+
+    sim_same = float(np.dot(embs[0], embs[1]))
+    sim_diff = float(np.dot(embs[0], embs[2]))
+    assert sim_same > 0.85
+    assert sim_same > sim_diff + 0.35
+
+    # Pure acoustic pipeline integration check
+    p_sub = tmp_path / "Dark_Sub.SerumPreset"
+    p_pluck = tmp_path / "Bright_Pluck.SerumPreset"
+    p_sub.write_bytes(b"s")
+    p_pluck.write_bytes(b"p")
+    idx_path = tmp_path / "acoustic_index.npz"
+    PresetIndex(
+        preset_paths=[str(p_sub), str(p_pluck)],
+        embeddings=embs[[0, 2]],
+        metadata={"embedder": "acoustic"},
+    ).save(idx_path)
+
+    class DummyExtractor(StemExtractor):
+        def extract(self, audio_path: Path | str, target: str = "bass") -> ExtractionResult:
+            return ExtractionResult(
+                audio=sub_b, sample_rate=sr, target=target, source_path=Path(audio_path)
+            )
+
+    in_wav = tmp_path / "sub_query.wav"
+    in_wav.write_bytes(_fake_encode_flac(sub_b, sr))
+    pipe = InverseSynthPipeline(
+        checkpoint_path=None,
+        extractor=DummyExtractor(),
+        normalizer=BassOneShotNormalizer(pitch_shift_mode="none"),
+        enable_synth_export=False,
+        preset_index_path=idx_path,
+        retrieval_blend=0.0,
+        device="cpu",
+    )
+    res = pipe.run(in_wav, tmp_path / "out" / "match.SerumPreset", render_preview=False)
+    assert res.retrieved_presets[0]["preset_path"] == str(p_sub)
+    assert res.retrieved_presets[0]["score"] > res.retrieved_presets[1]["score"] + 0.3
+
+
+
 
 
 
