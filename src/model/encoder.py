@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from typing import Sequence
 
 import numpy as np
@@ -249,17 +250,17 @@ class AudioEncoder(nn.Module):
         if self.freq_mask_param > 0 and self.num_freq_masks > 0 and n_mels > 1:
             max_f = min(self.freq_mask_param, n_mels - 1)
             for _ in range(self.num_freq_masks):
-                f = int(torch.randint(0, max_f + 1, (1,)).item())
+                f = random.randint(0, max_f)
                 if f > 0:
-                    f0 = int(torch.randint(0, n_mels - f + 1, (1,)).item())
+                    f0 = random.randint(0, n_mels - f)
                     x[:, :, f0 : f0 + f, :] = 0.0
 
         if self.time_mask_param > 0 and self.num_time_masks > 0 and n_frames > 1:
             max_t = min(self.time_mask_param, n_frames - 1)
             for _ in range(self.num_time_masks):
-                t = int(torch.randint(0, max_t + 1, (1,)).item())
+                t = random.randint(0, max_t)
                 if t > 0:
-                    t0 = int(torch.randint(0, n_frames - t + 1, (1,)).item())
+                    t0 = random.randint(0, n_frames - t)
                     x[:, :, :, t0 : t0 + t] = 0.0
 
         return x

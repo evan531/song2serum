@@ -59,15 +59,15 @@ def _run_epoch(
     context = torch.enable_grad() if is_train else torch.no_grad()
     with context:
         for batch in loader:
-            audio = batch["audio"].to(
-                device, dtype=torch.float32, non_blocking=(device.type == "cuda")
-            )
+            raw_audio = batch["audio"]
+            is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
+            audio = raw_audio.to(device, non_blocking=is_pinned).float()
             targets = {
                 "continuous": batch["continuous"].to(
-                    device, non_blocking=(device.type == "cuda")
+                    device, non_blocking=(device.type == "cuda" and batch["continuous"].is_pinned())
                 ),
                 "categorical": {
-                    k: v.to(device, non_blocking=(device.type == "cuda"))
+                    k: v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
                     for k, v in batch["categorical"].items()
                 },
             }
@@ -89,6 +89,16 @@ def _run_epoch(
                     },
                 }
                 loss, metrics = criterion(preds_f32, targets)
+
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite loss detected ({metrics}) | "
+                    f"amp_dtype={amp_dtype} | "
+                    f"audio_finite={bool(torch.isfinite(audio).all())} "
+                    f"audio_range=({float(audio.min()):.2f}, {float(audio.max()):.2f}) | "
+                    f"cont_pred_finite={bool(torch.isfinite(preds_f32['continuous']).all())} | "
+                    f"cont_targ_finite={bool(torch.isfinite(targets['continuous']).all())}"
+                )
 
             if is_train:
                 assert optimizer is not None
@@ -149,14 +159,14 @@ def _evaluate_per_param(
     cat_count = {p.name: 0 for p in cat_specs}
 
     for batch in loader:
-        audio = batch["audio"].to(
-            device, dtype=torch.float32, non_blocking=(device.type == "cuda")
-        )
+        raw_audio = batch["audio"]
+        is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
+        audio = raw_audio.to(device, non_blocking=is_pinned).float()
         preds = model(audio, is_mel=is_mel)
         b = int(audio.shape[0])
 
         cat_targets = {
-            k: v.to(device, non_blocking=(device.type == "cuda"))
+            k: v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
             for k, v in batch["categorical"].items()
         }
 
