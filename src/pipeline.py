@@ -150,11 +150,14 @@ def load_inverse_synth_checkpoint(
     hidden_dim = int(model_kwargs.get("hidden_dim", latent_dim))
     condition_dim = int(model_kwargs.get("condition_dim", 0))
     dropout = float(model_kwargs.get("dropout", 0.1))
+    # Default to 1 when loading older V1 checkpoints that omitted `stem_stride`
+    stem_stride = int(model_kwargs.get("stem_stride", 1))
 
     AudioEncoder, SerumParamHead, InverseSynthModel = _import_model_classes()
     encoder = AudioEncoder(
         sample_rate=cfg.audio_contract.sample_rate,
         latent_dim=latent_dim,
+        stem_stride=stem_stride,
     )
     head = SerumParamHead(
         config=cfg,

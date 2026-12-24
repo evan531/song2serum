@@ -121,6 +121,7 @@ class AudioEncoder(nn.Module):
         f_max: float | None = None,
         latent_dim: int = 256,
         channels: Sequence[int] = (32, 64, 128, 256),
+        stem_stride: int = 2,
         log_eps: float = 1e-6,
         spec_augment: bool = False,
         freq_mask_param: int = 12,
@@ -141,6 +142,7 @@ class AudioEncoder(nn.Module):
         self.f_min = float(f_min)
         self.f_max = float(sample_rate / 2.0 if f_max is None else f_max)
         self.latent_dim = int(latent_dim)
+        self.stem_stride = int(stem_stride)
         self.log_eps = float(log_eps)
         self.spec_augment = bool(spec_augment)
         self.freq_mask_param = int(freq_mask_param)
@@ -165,7 +167,7 @@ class AudioEncoder(nn.Module):
 
         self.input_norm = nn.BatchNorm2d(1)
         self.stem = nn.Sequential(
-            nn.Conv2d(1, channels[0], kernel_size=3, stride=1, padding=1, bias=False),
+            nn.Conv2d(1, channels[0], kernel_size=3, stride=self.stem_stride, padding=1, bias=False),
             nn.BatchNorm2d(channels[0]),
             nn.GELU(),
         )

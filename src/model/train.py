@@ -215,11 +215,17 @@ def train(
     seed: int = 42,
     device: str = "auto",
     cache_mels: bool = False,
+    stem_stride: int = 2,
+    compile_model: bool = False,
 ) -> dict[str, Any]:
     """Train `InverseSynthModel` on sharded FLAC + JSON datasets and save checkpoints."""
     set_seed(seed)
     dev = resolve_device(device)
     use_amp = dev.type == "cuda"
+    if use_amp:
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
     amp_dtype = (
         torch.bfloat16
         if (use_amp and torch.cuda.is_bf16_supported())
@@ -260,10 +266,12 @@ def train(
         "condition_dim": 0,
         "hidden_dim": int(latent_dim),
         "dropout": float(dropout),
+        "stem_stride": int(stem_stride),
     }
     encoder = AudioEncoder(
         sample_rate=model_kwargs["sample_rate"],
         latent_dim=model_kwargs["latent_dim"],
+        stem_stride=model_kwargs["stem_stride"],
         spec_augment=bool(spec_augment),
     )
     head = SerumParamHead(
@@ -273,7 +281,11 @@ def train(
         hidden_dim=model_kwargs["hidden_dim"],
         dropout=model_kwargs["dropout"],
     )
-    model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
+    raw_model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
+    model: Any = raw_model
+    if compile_model and dev.type == "cuda" and hasattr(torch, "compile"):
+        print("Compiling InverseSynthModel with torch.compile()...")
+        model = torch.compile(raw_model)
     criterion = InverseSynthLoss(
         config=config,
         continuous_weight=continuous_weight,
@@ -336,9 +348,17 @@ def train(
             drop_last=False,
         )
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=lr, weight_decay=weight_decay
-    )
+    try:
+        optimizer = torch.optim.AdamW(
+            raw_model.parameters(),
+            lr=lr,
+            weight_decay=weight_decay,
+            fused=(dev.type == "cuda"),
+        )
+    except TypeError:
+        optimizer = torch.optim.AdamW(
+            raw_model.parameters(), lr=lr, weight_decay=weight_decay
+        )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
     )
@@ -430,7 +450,7 @@ def train(
 
         _save_checkpoint(
             path=last_path,
-            model=model,
+            model=raw_model,
             config=config,
             model_kwargs=model_kwargs,
             epoch=epoch,
@@ -442,7 +462,7 @@ def train(
             epochs_without_improvement = 0
             _save_checkpoint(
                 path=best_path,
-                model=model,
+                model=raw_model,
                 config=config,
                 model_kwargs=model_kwargs,
                 epoch=epoch,
@@ -470,9 +490,9 @@ def train(
         eval_batches = eval_loader
     if best_path.exists():
         best_ckpt = torch.load(str(best_path), map_location=dev, weights_only=False)
-        model.load_state_dict(best_ckpt["model_state_dict"])
+        raw_model.load_state_dict(best_ckpt["model_state_dict"])
     per_param_metrics = _evaluate_per_param(
-        model=model,
+        model=raw_model,
         loader=eval_batches,
         config=config,
         device=dev,
@@ -522,6 +542,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Precompute and cache Log-Mel spectrograms in RAM before training.",
     )
+    parser.add_argument(
+        "--stem-stride",
+        type=int,
+        default=2,
+        help="Stride for initial AudioEncoder stem Conv2d (default: 2 for ~3x faster training).",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile() on CUDA GPUs for fused Conv+BN+GELU kernels.",
+    )
     args = parser.parse_args(argv)
 
     result = train(
@@ -544,6 +575,8 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
         cache_mels=args.cache_mels,
+        stem_stride=args.stem_stride,
+        compile_model=args.compile,
     )
     print(
         f"Training complete. Best val_loss={result['best_val_loss']:.4f} | "
