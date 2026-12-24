@@ -2,6 +2,7 @@
 
 from src.synth.host import SerumHost, apply_domain_randomization, discover_presets
 from src.synth.preset_index import PresetIndex, PresetMatch
+from src.synth.serum_preset import raw_state_to_serumpreset, serumpreset_to_raw_state
 
 __all__ = [
     "PresetIndex",
@@ -9,4 +10,6 @@ __all__ = [
     "SerumHost",
     "apply_domain_randomization",
     "discover_presets",
+    "raw_state_to_serumpreset",
+    "serumpreset_to_raw_state",
 ]

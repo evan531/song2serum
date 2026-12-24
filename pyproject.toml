@@ -32,6 +32,7 @@ pitch = [
 # Stage 4: Local Windows VST3 hosting & domain randomization
 synth = [
     "pedalboard>=0.9.9",
+    "zstandard>=0.22.0",
 ]
 dawdreamer = [
     "dawdreamer>=0.8.0",

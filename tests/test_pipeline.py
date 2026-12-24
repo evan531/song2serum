@@ -427,4 +427,78 @@ def test_conditional_loss_masking_and_spec_augment() -> None:
     assert torch.allclose(e1, e2)
 
 
+def test_native_serumpreset_codec_roundtrip() -> None:
+    import hashlib
+    import struct
+
+    from src.synth.serum_preset import (
+        build_xfer_json,
+        extract_icomponent_from_raw_state,
+        juce_b64_decode,
+        juce_b64_encode,
+        parse_cbor_top_level_spans,
+        parse_xfer_json,
+        raw_state_to_serumpreset,
+        rebuild_cbor_map,
+        serumpreset_to_raw_state,
+        _cbor_encode_text,
+    )
+
+    # 1. JUCE base64 roundtrip
+    sample_bytes = b"XferJson\x00hello-serum2-preset-bytes"
+    assert juce_b64_decode(juce_b64_encode(sample_bytes)) == sample_bytes
+
+    # 2. Construct synthetic Init raw_state (IComponent with `"component": "processor"`)
+    ic_cbor = rebuild_cbor_map(
+        [
+            _cbor_encode_text("Oscillator0") + _cbor_encode_text("init_osc"),
+            _cbor_encode_text("component") + _cbor_encode_text("processor"),
+        ]
+    )
+    ic_container = build_xfer_json(
+        {"component": "processor", "product": "Serum2", "version": 7.0}, ic_cbor
+    )
+    xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?> '
+        f"<VST3PluginState><IComponent>{juce_b64_encode(ic_container)}</IComponent>"
+        f"<IEditController>0.</IEditController></VST3PluginState>"
+    ).encode("utf-8")
+    template_raw_state = b"VC2!" + struct.pack("<I", len(xml)) + xml + b"\x00"
+
+    # 3. Construct synthetic .SerumPreset (with `"fileType": "SerumPreset"` and custom osc)
+    sp_cbor = rebuild_cbor_map(
+        [
+            _cbor_encode_text("Oscillator0") + _cbor_encode_text("growl_osc"),
+            _cbor_encode_text("fileType") + _cbor_encode_text("SerumPreset"),
+            _cbor_encode_text("presetName") + _cbor_encode_text("Test Growl"),
+        ]
+    )
+    sp_bytes = build_xfer_json(
+        {"fileType": "SerumPreset", "presetName": "Test Growl", "product": "Serum2", "version": 7.0},
+        sp_cbor,
+    )
+
+    # 4. Convert .SerumPreset -> raw_state and check `"component"` + `"Oscillator0"` + md5(zstd)
+    merged_raw_state = serumpreset_to_raw_state(sp_bytes, template_raw_state)
+    merged_ic = extract_icomponent_from_raw_state(merged_raw_state)
+    merged_hdr, _rest, merged_zstd, merged_cbor = parse_xfer_json(merged_ic)
+    assert merged_hdr["component"] == "processor"
+    assert merged_hdr["hash"] == hashlib.md5(merged_zstd).hexdigest()
+    spans = parse_cbor_top_level_spans(merged_cbor)
+    assert "component" in spans
+    assert b"growl_osc" in merged_cbor
+
+    # 5. Export raw_state -> .SerumPreset and verify processor `"component"` is stripped
+    exported_sp = raw_state_to_serumpreset(merged_raw_state, preset_name="Exported Bass")
+    exp_hdr, _exp_rest, exp_zstd, exp_cbor = parse_xfer_json(exported_sp)
+    assert exp_hdr["fileType"] == "SerumPreset"
+    assert exp_hdr["presetName"] == "Exported Bass"
+    assert exp_hdr["hash"] == hashlib.md5(exp_zstd).hexdigest()
+    exp_spans = parse_cbor_top_level_spans(exp_cbor)
+    assert "component" not in exp_spans
+    assert "fileType" in exp_spans
+    assert b"growl_osc" in exp_cbor
+
+
+
 

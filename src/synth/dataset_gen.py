@@ -205,6 +205,7 @@ def _run_generation_loop(
     current_preset_name = "init"
     base_params: dict[str, float] | None = None
     remaining_for_preset = 0
+    active_presets = list(seed_presets)
 
     with TarShardWriter(
         out_dir, samples_per_shard=samples_per_shard, prefix=shard_prefix
@@ -219,12 +220,16 @@ def _run_generation_loop(
 
             # Load a new seed preset only once every `mutations_per_preset` samples
             if base_params is None or remaining_for_preset <= 0:
-                if seed_presets:
-                    preset_path = seed_presets[int(rng.integers(0, len(seed_presets)))]
-                    host.load_preset(preset_path)
-                    current_preset_name = preset_path.name
-                else:
-                    current_preset_name = "init"
+                loaded_name = "init"
+                while active_presets:
+                    pick_idx = int(rng.integers(0, len(active_presets)))
+                    preset_path = active_presets[pick_idx]
+                    if host.load_preset(preset_path):
+                        loaded_name = preset_path.name
+                        break
+                    # Remove unsupported presets (e.g. legacy .fxp on Serum 2 VST3) so we don't retry them
+                    active_presets.pop(pick_idx)
+                current_preset_name = loaded_name
                 base_params = host.get_schema_params(config)
                 remaining_for_preset = muts_per_preset
 

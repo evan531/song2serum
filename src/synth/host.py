@@ -177,6 +177,7 @@ class SerumHost:
 
         self._plugin: Any = None
         self._engine: Any = None
+        self._init_raw_state: bytes | None = None
         self._param_list: list[VSTParamInfo] = []
         self._name_to_param: dict[str, VSTParamInfo] = {}
         self._norm_name_to_param: dict[str, VSTParamInfo] = {}
@@ -212,6 +213,12 @@ class SerumHost:
             self._plugin = load_plugin(str(self.vst_path), plugin_name=self.plugin_name)
         else:
             self._plugin = load_plugin(str(self.vst_path))
+
+        if hasattr(self._plugin, "raw_state"):
+            try:
+                self._init_raw_state = bytes(self._plugin.raw_state)
+            except Exception:
+                self._init_raw_state = None
 
     def _load_dawdreamer(self) -> None:
         try:
@@ -323,14 +330,29 @@ class SerumHost:
             raise FileNotFoundError(f"Preset file not found: {path}")
 
         if self.backend == "pedalboard":
-            raw_bytes = path.read_bytes()
-            # Pedalboard exposes `raw_state` on VST3Plugin for raw preset/state blobs.
-            if hasattr(self._plugin, "raw_state"):
+            suffix = path.suffix.lower()
+            if suffix == ".serumpreset":
+                if self._init_raw_state is None or not hasattr(self._plugin, "raw_state"):
+                    return False
                 try:
-                    self._plugin.raw_state = raw_bytes
+                    from src.synth.serum_preset import serumpreset_to_raw_state
+
+                    state_bytes = serumpreset_to_raw_state(
+                        path.read_bytes(), self._init_raw_state
+                    )
+                    self._plugin.raw_state = state_bytes
                     return True
                 except Exception:
                     return False
+
+            if suffix == ".vstpreset" and hasattr(self._plugin, "load_preset"):
+                try:
+                    self._plugin.load_preset(str(path))
+                    return True
+                except Exception:
+                    return False
+
+            # Serum 1 `.fxp` files are not natively loadable by Serum 2 VST3 `raw_state`.
             return False
 
         # dawdreamer supports load_preset for .fxp / .vstpreset
@@ -392,11 +414,23 @@ class SerumHost:
 
         self.set_schema_params(config, predicted_params)
 
-        # Save raw VST3 state if supported
+        # Save native `.SerumPreset` or raw VST3 state if supported
         state_saved = False
         if self.backend == "pedalboard" and hasattr(self._plugin, "raw_state"):
             try:
-                out_path.write_bytes(bytes(self._plugin.raw_state))
+                # Render a brief block so Serum 2's VST3 processor commits parameter changes into IComponent
+                self._plugin([], duration=0.05, sample_rate=config.audio_contract.sample_rate, reset=False)
+                raw_state = bytes(self._plugin.raw_state)
+                if out_path.suffix.lower() == ".serumpreset":
+                    from src.synth.serum_preset import raw_state_to_serumpreset
+
+                    out_bytes = raw_state_to_serumpreset(
+                        raw_state,
+                        preset_name=out_path.stem,
+                    )
+                    out_path.write_bytes(out_bytes)
+                else:
+                    out_path.write_bytes(raw_state)
                 state_saved = True
             except Exception:
                 state_saved = False
