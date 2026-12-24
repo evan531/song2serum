@@ -292,19 +292,30 @@ class SerumHost:
         )
 
     def get_param(self, spec: ParamSpec) -> float:
-        """Read a normalized [0.0, 1.0] VST3 parameter value."""
+        """Read a normalized [0.0, 1.0] VST3 parameter value.
+
+        Serum 2 dynamically renames oscillator-mode-specific parameters (e.g. `a_wt_pos`
+        disappears when a preset switches Osc A to Granular/Multisample/Spectral mode).
+        If a parameter is absent in the current preset's oscillator mode, returns 0.0.
+        """
         info = self.resolve_param(spec)
         if self.backend == "pedalboard":
-            param_obj = self._plugin.parameters[info.name]
+            params = self._plugin.parameters
+            if info.name not in params:
+                return 0.0
+            param_obj = params[info.name]
             return float(np.clip(getattr(param_obj, "raw_value", 0.0), 0.0, 1.0))
         return float(np.clip(self._plugin.get_parameter(info.index), 0.0, 1.0))
 
     def set_param(self, spec: ParamSpec, value: float) -> None:
-        """Write a normalized [0.0, 1.0] VST3 parameter value."""
+        """Write a normalized [0.0, 1.0] VST3 parameter value (no-op if inactive in current mode)."""
         clamped = float(np.clip(value, 0.0, 1.0))
         info = self.resolve_param(spec)
         if self.backend == "pedalboard":
-            param_obj = self._plugin.parameters[info.name]
+            params = self._plugin.parameters
+            if info.name not in params:
+                return
+            param_obj = params[info.name]
             param_obj.raw_value = clamped
         else:
             self._plugin.set_parameter(info.index, clamped)

@@ -420,6 +420,7 @@ class BassOneShotNormalizer:
             fmin=self.min_bass_hz,
             fmax=self.max_bass_hz,
             sr=sr,
+            frame_length=4096,
             hop_length=hop_length,
         )
         f0_clean = np.nan_to_num(f0, nan=0.0)
