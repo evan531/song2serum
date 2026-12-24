@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, random_split
 
 from src.config import DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
-from src.model.dataset import ShardedSerumDataset, split_shards
+from src.model.dataset import CachedMelDataset, ShardedSerumDataset, split_shards
 from src.model.encoder import AudioEncoder
 from src.model.heads import InverseSynthLoss, InverseSynthModel, SerumParamHead
 
@@ -42,6 +43,7 @@ def _run_epoch(
     scaler: torch.amp.GradScaler | None = None,
     use_amp: bool = False,
     amp_dtype: torch.dtype = torch.float16,
+    is_mel: bool = False,
 ) -> dict[str, float]:
     is_train = optimizer is not None
     model.train(is_train)
@@ -76,7 +78,7 @@ def _run_epoch(
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp
             ):
-                preds = model(audio)
+                preds = model(audio, is_mel=is_mel)
             with torch.amp.autocast(device_type=device.type, enabled=False):
                 preds_f32 = {
                     "continuous": preds["continuous"].float(),
@@ -139,6 +141,7 @@ def train(
     latent_dim: int = 256,
     seed: int = 42,
     device: str = "auto",
+    cache_mels: bool = False,
 ) -> dict[str, Any]:
     """Train `InverseSynthModel` on sharded FLAC + JSON datasets and save checkpoints."""
     set_seed(seed)
@@ -178,31 +181,6 @@ def train(
             train_dataset = full_dataset
             val_dataset = None
 
-    pin_memory = dev.type == "cuda"
-    persistent_workers = num_workers > 0
-    train_loader: DataLoader[dict[str, Any]] = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
-        drop_last=False,
-    )
-    val_loader: DataLoader[dict[str, Any]] | None = (
-        DataLoader(
-            val_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=pin_memory,
-            persistent_workers=persistent_workers,
-            drop_last=False,
-        )
-        if val_dataset is not None
-        else None
-    )
-
     model_kwargs = {
         "sample_rate": config.audio_contract.sample_rate,
         "latent_dim": int(latent_dim),
@@ -223,6 +201,61 @@ def train(
     )
     model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
     criterion = InverseSynthLoss(config=config)
+
+    if cache_mels:
+        t0 = time.perf_counter()
+        cache_batch_size = max(batch_size, 128)
+        train_dataset = CachedMelDataset(
+            train_dataset,
+            encoder=encoder,
+            device=dev,
+            batch_size=cache_batch_size,
+            num_workers=num_workers,
+        )
+        total_cache_mb = train_dataset.memory_mb
+        if val_dataset is not None:
+            val_dataset = CachedMelDataset(
+                val_dataset,
+                encoder=encoder,
+                device=dev,
+                batch_size=cache_batch_size,
+                num_workers=num_workers,
+            )
+            total_cache_mb += val_dataset.memory_mb
+        cache_elapsed = time.perf_counter() - t0
+        print(
+            f"Cached Log-Mel spectrograms in RAM: {total_cache_mb:.1f} MB "
+            f"in {cache_elapsed:.1f}s"
+        )
+        loader_workers = 0
+        persistent_workers = False
+    else:
+        loader_workers = num_workers
+        persistent_workers = num_workers > 0
+
+    pin_memory = dev.type == "cuda"
+    train_loader: DataLoader[dict[str, Any]] = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=loader_workers,
+        pin_memory=pin_memory,
+        persistent_workers=persistent_workers,
+        drop_last=False,
+    )
+    val_loader: DataLoader[dict[str, Any]] | None = (
+        DataLoader(
+            val_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=loader_workers,
+            pin_memory=pin_memory,
+            persistent_workers=persistent_workers,
+            drop_last=False,
+        )
+        if val_dataset is not None
+        else None
+    )
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr, weight_decay=weight_decay
@@ -255,6 +288,7 @@ def train(
             scaler=scaler,
             use_amp=use_amp,
             amp_dtype=amp_dtype,
+            is_mel=cache_mels,
         )
         if val_loader is not None:
             val_metrics = _run_epoch(
@@ -266,6 +300,7 @@ def train(
                 scaler=None,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
+                is_mel=cache_mels,
             )
             monitor_loss = val_metrics["loss"]
         else:
@@ -337,6 +372,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--latent-dim", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--cache-mels",
+        action="store_true",
+        help="Precompute and cache Log-Mel spectrograms in RAM before training.",
+    )
     args = parser.parse_args(argv)
 
     result = train(
@@ -352,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         latent_dim=args.latent_dim,
         seed=args.seed,
         device=args.device,
+        cache_mels=args.cache_mels,
     )
     print(
         f"Training complete. Best val_loss={result['best_val_loss']:.4f} | "

@@ -224,9 +224,9 @@ class AudioEncoder(nn.Module):
             return super().train(False)
         return super().train(mode)
 
-    def forward(self, audio: torch.Tensor) -> torch.Tensor:
-        x = self.compute_log_mel(audio)
-        x = self.input_norm(x)
+    def forward_from_mel(self, log_mel: torch.Tensor) -> torch.Tensor:
+        """Encode a precomputed `(B, 1, n_mels, T_frames)` Log-Mel tensor into `(B, latent_dim)`."""
+        x = self.input_norm(log_mel)
         x = self.stem(x)
         x = self.stages(x)
 
@@ -234,3 +234,6 @@ class AudioEncoder(nn.Module):
         max_pool = x.amax(dim=(-2, -1))
         pooled = torch.cat([avg_pool, max_pool], dim=-1)
         return self.proj(pooled)
+
+    def forward(self, audio: torch.Tensor) -> torch.Tensor:
+        return self.forward_from_mel(self.compute_log_mel(audio))

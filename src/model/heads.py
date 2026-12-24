@@ -116,8 +116,11 @@ class InverseSynthModel(nn.Module):
         self,
         audio: torch.Tensor,
         condition: torch.Tensor | None = None,
+        is_mel: bool = False,
     ) -> dict[str, Any]:
-        embedding = self.encoder(audio)
+        embedding = (
+            self.encoder.forward_from_mel(audio) if is_mel else self.encoder(audio)
+        )
         head_out = self.head(embedding, condition=condition)
         return {
             "continuous": head_out["continuous"],

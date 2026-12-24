@@ -7,13 +7,16 @@ import random
 import tarfile
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import TYPE_CHECKING, Any, BinaryIO, Sequence
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 from src.config import SynthConfig
+
+if TYPE_CHECKING:
+    from src.model.encoder import AudioEncoder
 
 
 def _decode_flac(data: bytes) -> tuple[np.ndarray, int]:
@@ -239,4 +242,99 @@ class ShardedSerumDataset(Dataset[dict[str, Any]]):
             "continuous": self._extract_continuous(meta),
             "categorical": self._extract_categorical(meta),
             "sample_id": sample_id,
+        }
+
+
+class CachedMelDataset(Dataset[dict[str, Any]]):
+    """In-memory RAM cache of GPU-precomputed Log-Mel spectrograms and targets.
+
+    Iterates through a source dataset (e.g. `ShardedSerumDataset` or `Subset`) once,
+    computes `(1, n_mels, T_frames)` Log-Mel spectrograms on `device` via
+    `encoder.compute_log_mel`, and stores them on CPU in `dtype` (default `float16`).
+    """
+
+    def __init__(
+        self,
+        source_dataset: Dataset[dict[str, Any]],
+        encoder: AudioEncoder,
+        device: torch.device | str,
+        batch_size: int = 128,
+        num_workers: int = 2,
+        dtype: torch.dtype = torch.float16,
+    ) -> None:
+        dev = torch.device(device)
+        loader: DataLoader[dict[str, Any]] = DataLoader(
+            source_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=(dev.type == "cuda"),
+            drop_last=False,
+        )
+
+        mels_list: list[torch.Tensor] = []
+        cont_list: list[torch.Tensor] = []
+        cat_lists: dict[str, list[torch.Tensor]] = {}
+        sample_ids: list[str] = []
+
+        with torch.no_grad():
+            for batch in loader:
+                audio = batch["audio"].to(dev, non_blocking=(dev.type == "cuda"))
+                mel = encoder.compute_log_mel(audio).to(device="cpu", dtype=dtype)
+                mels_list.append(mel)
+                cont_list.append(batch["continuous"].to(device="cpu", dtype=torch.float32))
+                for k, v in batch["categorical"].items():
+                    cat_lists.setdefault(k, []).append(v.to(device="cpu", dtype=torch.long))
+                sample_ids.extend(str(sid) for sid in batch["sample_id"])
+
+        if mels_list:
+            self.mels: torch.Tensor = torch.cat(mels_list, dim=0)
+            self.continuous: torch.Tensor = torch.cat(cont_list, dim=0)
+            self.categorical: dict[str, torch.Tensor] = {
+                k: torch.cat(vs, dim=0) for k, vs in cat_lists.items()
+            }
+        else:
+            self.mels = torch.empty((0, 1, encoder.n_mels, 0), dtype=dtype)
+            self.continuous = torch.empty((0, 0), dtype=torch.float32)
+            self.categorical = {}
+        self.sample_ids: list[str] = sample_ids
+
+    @classmethod
+    def from_dataset(
+        cls,
+        source_dataset: Dataset[dict[str, Any]],
+        encoder: AudioEncoder,
+        device: torch.device | str,
+        batch_size: int = 128,
+        num_workers: int = 2,
+        dtype: torch.dtype = torch.float16,
+    ) -> "CachedMelDataset":
+        """Build a `CachedMelDataset` from an existing waveform dataset."""
+        return cls(
+            source_dataset=source_dataset,
+            encoder=encoder,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            dtype=dtype,
+        )
+
+    @property
+    def memory_mb(self) -> float:
+        """Total RAM footprint of cached tensors in megabytes."""
+        total_bytes = self.mels.numel() * self.mels.element_size()
+        total_bytes += self.continuous.numel() * self.continuous.element_size()
+        for tensor in self.categorical.values():
+            total_bytes += tensor.numel() * tensor.element_size()
+        return total_bytes / (1024.0 * 1024.0)
+
+    def __len__(self) -> int:
+        return len(self.sample_ids)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        return {
+            "audio": self.mels[idx].float(),
+            "continuous": self.continuous[idx],
+            "categorical": {k: v[idx] for k, v in self.categorical.items()},
+            "sample_id": self.sample_ids[idx],
         }
