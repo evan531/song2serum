@@ -52,6 +52,38 @@ def split_shards(
     if not (0.0 <= val_fraction < 1.0):
         raise ValueError(f"val_fraction must be in [0.0, 1.0), got {val_fraction}")
 
+    if val_fraction > 0.0:
+        # 1. Honor explicit preset-disjoint shard lists in manifest.json when present
+        manifest_path = directory / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                manifest = None
+            if isinstance(manifest, dict):
+                raw_train = manifest.get("train_shards")
+                raw_val = manifest.get("val_shards")
+                if (
+                    isinstance(raw_train, list)
+                    and isinstance(raw_val, list)
+                    and raw_train
+                    and raw_val
+                ):
+                    train_paths = sorted({directory / Path(str(name)).name for name in raw_train})
+                    val_paths = sorted({directory / Path(str(name)).name for name in raw_val})
+                    if (
+                        all(p.is_file() for p in train_paths)
+                        and all(p.is_file() for p in val_paths)
+                        and not (set(train_paths) & set(val_paths))
+                    ):
+                        return train_paths, val_paths
+
+        # 2. Fallback to explicit `train_*.tar` / `val_*.tar` shard naming convention
+        train_named = [p for p in shards if p.name.startswith("train_")]
+        val_named = [p for p in shards if p.name.startswith("val_")]
+        if train_named and val_named and (len(train_named) + len(val_named) == len(shards)):
+            return sorted(train_named), sorted(val_named)
+
     shuffled = list(shards)
     rng = random.Random(seed)
     rng.shuffle(shuffled)

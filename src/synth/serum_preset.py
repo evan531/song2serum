@@ -16,37 +16,130 @@ import hashlib
 import json
 import struct
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 JUCE_B64_ALPHABET = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
 _JUCE_B64_INV = {ch: idx for idx, ch in enumerate(JUCE_B64_ALPHABET)}
+_JUCE_B64_ENC_LUT = np.frombuffer(JUCE_B64_ALPHABET.encode("ascii"), dtype=np.uint8)
+_JUCE_B64_DEC_LUT = np.full(256, 255, dtype=np.uint8)
+for _idx, _ch in enumerate(JUCE_B64_ALPHABET):
+    _JUCE_B64_DEC_LUT[ord(_ch)] = _idx
+
+# Top-level CBOR module key groups verified in native Serum 2 `.SerumPreset` files.
+PRESET_MODULE_GROUPS: dict[str, tuple[str, ...]] = {
+    "oscillators": (
+        "Oscillator0",
+        "Oscillator1",
+        "Oscillator2",
+        "Oscillator3",
+        "Oscillator4",
+        "Osc",
+        "WTOsc",
+        "SpectralOsc",
+        "GranularOsc",
+        "MultiSampleOsc",
+    ),
+    "filters": (
+        "VoiceFilter0",
+        "VoiceFilter1",
+        "Filter",
+    ),
+    "fx": (
+        "FXRack0",
+        "FXRack1",
+        "FXRack2",
+    ),
+    "lfos": tuple(f"LFO{i}" for i in range(10)),
+    "envelopes": tuple(f"Env{i}" for i in range(4)),
+    "macros": tuple(f"Macro{i}" for i in range(8)),
+}
 
 
 def juce_b64_encode(data: bytes) -> str:
-    """Encode raw bytes using JUCE `MemoryBlock::toBase64Encoding()`."""
-    out: list[str] = []
+    """Encode raw bytes using JUCE `MemoryBlock::toBase64Encoding()` (vectorized)."""
     n = len(data)
-    for i in range(0, n, 3):
-        chunk = data[i : i + 3]
-        val = int.from_bytes(chunk, "little")
-        num_chars = (len(chunk) * 8 + 5) // 6
-        for k in range(num_chars):
-            out.append(JUCE_B64_ALPHABET[(val >> (6 * k)) & 63])
-    return f"{n}." + "".join(out)
+    if n == 0:
+        return "0."
+
+    full_groups, rem = divmod(n, 3)
+    parts: list[bytes] = []
+    if full_groups > 0:
+        triples = np.frombuffer(data, dtype=np.uint8, count=full_groups * 3).reshape(
+            full_groups, 3
+        )
+        b0 = triples[:, 0].astype(np.uint32)
+        b1 = triples[:, 1].astype(np.uint32)
+        b2 = triples[:, 2].astype(np.uint32)
+        vals = b0 | (b1 << 8) | (b2 << 16)
+        idx = np.empty((full_groups, 4), dtype=np.uint8)
+        idx[:, 0] = (vals & 63).astype(np.uint8)
+        idx[:, 1] = ((vals >> 6) & 63).astype(np.uint8)
+        idx[:, 2] = ((vals >> 12) & 63).astype(np.uint8)
+        idx[:, 3] = ((vals >> 18) & 63).astype(np.uint8)
+        parts.append(_JUCE_B64_ENC_LUT[idx].tobytes())
+
+    if rem > 0:
+        tail = data[full_groups * 3 :]
+        val = int.from_bytes(tail, "little")
+        num_chars = (rem * 8 + 5) // 6
+        parts.append(
+            "".join(JUCE_B64_ALPHABET[(val >> (6 * k)) & 63] for k in range(num_chars)).encode(
+                "ascii"
+            )
+        )
+
+    return f"{n}." + b"".join(parts).decode("ascii")
 
 
 def juce_b64_decode(text: str) -> bytes:
-    """Decode JUCE `MemoryBlock::toBase64Encoding()` back to raw bytes."""
+    """Decode JUCE `MemoryBlock::toBase64Encoding()` back to raw bytes (vectorized)."""
     size_str, body = text.strip().split(".", 1)
     size = int(size_str)
-    out = bytearray()
-    for i in range(0, len(body), 4):
-        chunk = body[i : i + 4]
-        val = 0
-        for k, ch in enumerate(chunk):
-            val |= _JUCE_B64_INV[ch] << (6 * k)
-        out.extend(val.to_bytes(3, "little"))
-    return bytes(out[:size])
+    if size == 0:
+        return b""
+
+    raw_ascii = np.frombuffer(body.encode("ascii"), dtype=np.uint8)
+    vals6 = _JUCE_B64_DEC_LUT[raw_ascii]
+    if np.any(vals6 == 255):
+        bad = int(raw_ascii[int(np.flatnonzero(vals6 == 255)[0])])
+        raise KeyError(chr(bad))
+
+    n_chars = int(vals6.size)
+    padded_len = ((n_chars + 3) // 4) * 4
+    if padded_len != n_chars:
+        padded = np.zeros(padded_len, dtype=np.uint8)
+        padded[:n_chars] = vals6
+    else:
+        padded = vals6
+
+    quads = padded.reshape(-1, 4).astype(np.uint32)
+    packed = quads[:, 0] | (quads[:, 1] << 6) | (quads[:, 2] << 12) | (quads[:, 3] << 18)
+    out = np.empty((packed.shape[0], 3), dtype=np.uint8)
+    out[:, 0] = (packed & 0xFF).astype(np.uint8)
+    out[:, 1] = ((packed >> 8) & 0xFF).astype(np.uint8)
+    out[:, 2] = ((packed >> 16) & 0xFF).astype(np.uint8)
+    return out.tobytes()[:size]
+
+
+def read_xfer_json_header(path: Path | str) -> dict[str, Any] | None:
+    """Read only the uncompressed `XferJson` JSON header from a `.SerumPreset` file."""
+    try:
+        with Path(path).open("rb") as fh:
+            prefix = fh.read(17)
+            if len(prefix) < 17 or not prefix.startswith(b"XferJson\x00"):
+                return None
+            json_len = struct.unpack_from("<Q", prefix, 9)[0]
+            if json_len > 2_000_000:
+                return None
+            hdr_bytes = fh.read(json_len)
+        parsed = json.loads(hdr_bytes.decode("utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def _get_zstd() -> Any:
@@ -310,3 +403,63 @@ def raw_state_to_serumpreset(
         "version": ic_hdr.get("version", 7.0),
     }
     return build_xfer_json(preset_hdr, preset_cbor)
+
+
+def crossover_serumpresets(
+    base_preset_bytes: bytes,
+    donor_preset_bytes: bytes,
+    module_groups: Sequence[str],
+    preset_name: str = "Hybrid Bass",
+    author: str = "song2serum Hybridizer",
+    description: str = "CBOR module hybrid generated by song2serum",
+) -> bytes:
+    """Splice selected CBOR module groups from `donor_preset_bytes` into `base_preset_bytes`.
+
+    Copies raw CBOR key+value byte slices without re-encoding nested synth/wavetable data,
+    rebuilds the top-level CBOR map, recompresses with Zstd, and updates the `XferJson`
+    MD5 hash and metadata fields.
+    """
+    swap_keys: set[str] = set()
+    for group in module_groups:
+        key_group = PRESET_MODULE_GROUPS.get(group)
+        if key_group is None:
+            valid = ", ".join(sorted(PRESET_MODULE_GROUPS))
+            raise ValueError(f"Unknown preset module group '{group}'. Expected one of: {valid}")
+        swap_keys.update(key_group)
+
+    base_hdr, _, _, base_cbor = parse_xfer_json(base_preset_bytes)
+    _donor_hdr, _, _, donor_cbor = parse_xfer_json(donor_preset_bytes)
+
+    base_spans = parse_cbor_top_level_spans(base_cbor)
+    donor_spans = parse_cbor_top_level_spans(donor_cbor)
+
+    overrides: dict[str, bytes] = {
+        "fileType": _cbor_encode_text("fileType") + _cbor_encode_text("SerumPreset"),
+        "presetName": _cbor_encode_text("presetName") + _cbor_encode_text(preset_name),
+        "presetAuthor": _cbor_encode_text("presetAuthor") + _cbor_encode_text(author),
+        "presetDescription": _cbor_encode_text("presetDescription") + _cbor_encode_text(description),
+    }
+
+    all_keys = sorted(
+        (set(base_spans) - swap_keys - {"component"})
+        | (set(donor_spans) & swap_keys)
+        | set(overrides)
+    )
+    entries: list[bytes] = []
+    for key in all_keys:
+        if key in overrides:
+            entries.append(overrides[key])
+        elif key in swap_keys and key in donor_spans:
+            s, e = donor_spans[key]
+            entries.append(donor_cbor[s:e])
+        elif key in base_spans:
+            s, e = base_spans[key]
+            entries.append(base_cbor[s:e])
+
+    merged_cbor = rebuild_cbor_map(entries)
+    out_hdr = dict(base_hdr)
+    out_hdr["fileType"] = "SerumPreset"
+    out_hdr["presetName"] = preset_name
+    out_hdr["presetAuthor"] = author
+    out_hdr["presetDescription"] = description
+    return build_xfer_json(out_hdr, merged_cbor)

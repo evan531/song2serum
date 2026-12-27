@@ -14,7 +14,8 @@ venv/
 .env
 
 # Datasets & Model Checkpoints (large local files)
-data/shards/
+data/shards*/
+data/expanded_presets/
 data/*.json
 *.tar
 *.h5

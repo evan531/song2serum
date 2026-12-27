@@ -47,6 +47,7 @@ dev = [
 
 [project.scripts]
 serum-inspect-vst = "src.synth.inspect_vst:main"
+serum-expand-presets = "src.synth.expand_presets:main"
 serum-gen-dataset = "src.synth.dataset_gen:main"
 serum-train = "src.model.train:main"
 serum-infer = "src.pipeline:main"

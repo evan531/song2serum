@@ -32,41 +32,153 @@ def _normalize_param_key(name: str) -> str:
 
 
 def discover_presets(
-    presets_dir: Path | str,
+    presets_dir: Path | str | Sequence[Path | str],
     keywords: Sequence[str] | None = None,
     exclude_keywords: Sequence[str] | None = None,
+    extensions: Sequence[str] | None = None,
 ) -> list[Path]:
-    """Recursively discover `.SerumPreset` and `.fxp` files under `presets_dir`.
+    """Recursively discover `.SerumPreset` and `.fxp` files under one or more directories.
 
     Args:
-        presets_dir: Root presets directory (scanned recursively via `rglob`).
+        presets_dir: Root presets directory or sequence of directories (scanned recursively).
         keywords: Optional case-insensitive substrings to match against the
             relative file path/name (e.g., `["bass", "sub", "reese", "808"]`).
             If empty or None, all discovered presets are returned.
         exclude_keywords: Optional case-insensitive substrings to exclude
             (e.g., `["sfx", "riser", "sweep", "drum", "vocal"]`).
+        extensions: Optional lowercase extension whitelist (defaults to `PRESET_EXTENSIONS`).
     """
-    root = Path(presets_dir)
-    if not root.exists():
-        return []
+    if isinstance(presets_dir, (Path, str)):
+        roots = [Path(presets_dir)]
+    else:
+        roots = [Path(d) for d in presets_dir if d is not None]
 
+    allowed_exts = (
+        {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+        if extensions is not None
+        else PRESET_EXTENSIONS
+    )
     kw_lower = [k.lower().strip() for k in (keywords or []) if k and k.strip()]
     excl_lower = [k.lower().strip() for k in (exclude_keywords or []) if k and k.strip()]
+
     matched: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file():
+    seen: set[str] = set()
+    for root in roots:
+        if not root.exists():
             continue
-        if path.suffix.lower() not in PRESET_EXTENSIONS:
-            continue
-        rel_str = str(path.relative_to(root)).lower()
-        if excl_lower and any(ex in rel_str for ex in excl_lower):
-            continue
-        if kw_lower and not any(kw in rel_str for kw in kw_lower):
-            continue
-        matched.append(path)
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in allowed_exts:
+                continue
+            rel_str = str(path.relative_to(root)).lower()
+            if excl_lower and any(ex in rel_str for ex in excl_lower):
+                continue
+            if kw_lower and not any(kw in rel_str for kw in kw_lower):
+                continue
+            try:
+                key = str(path.resolve()).lower()
+            except OSError:
+                key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            matched.append(path)
 
     matched.sort(key=lambda p: str(p).lower())
     return matched
+
+
+def load_preset_manifest(manifest_path: Path | str) -> list[Path]:
+    """Load an ordered list of existing preset paths from a JSON catalog/manifest file."""
+    path = Path(manifest_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Preset manifest not found: {path}")
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict):
+        entries = raw.get("all_presets") or raw.get("presets") or []
+    else:
+        raise ValueError(f"Unsupported preset manifest format in: {path}")
+
+    resolved: list[Path] = []
+    seen: set[str] = set()
+    for item in entries:
+        p = Path(str(item))
+        if not p.is_absolute():
+            rel_candidate = path.parent / p
+            p = rel_candidate if rel_candidate.exists() else p
+        if not p.exists() or not p.is_file():
+            continue
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(p)
+    return resolved
+
+
+def evaluate_bass_audio_quality(
+    audio: np.ndarray,
+    sample_rate: int = 44100,
+    min_rms: float = 1e-3,
+    min_low_energy_ratio: float = 0.08,
+    min_active_sec: float = 0.15,
+    low_band_hz: tuple[float, float] = (25.0, 400.0),
+) -> tuple[bool, dict[str, float]]:
+    """Assess whether a rendered C2 one-shot is an audible, non-degenerate bass sound.
+
+    Checks finiteness, RMS loudness, low-bass/low-mid spectral energy ratio (25-400 Hz),
+    and active audible duration (>= -28 dB relative to peak frame).
+    """
+    mono = to_mono_float32(audio)
+    if mono.size == 0 or not np.all(np.isfinite(mono)):
+        return False, {"rms": 0.0, "low_energy_ratio": 0.0, "active_sec": 0.0}
+
+    rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))))
+    if rms < min_rms:
+        return False, {"rms": rms, "low_energy_ratio": 0.0, "active_sec": 0.0}
+
+    # Active audible duration via 25ms / 10ms RMS frames
+    frame_len = max(1, min(int(0.025 * sample_rate), mono.size))
+    hop = max(1, min(int(0.010 * sample_rate), frame_len))
+    n_frames = 1 + max(0, (mono.size - frame_len) // hop)
+    frame_rms = np.empty(n_frames, dtype=np.float64)
+    for i in range(n_frames):
+        s = i * hop
+        seg = mono[s : s + frame_len]
+        frame_rms[i] = np.sqrt(float(np.mean(seg.astype(np.float64) ** 2)) + 1e-12)
+
+    peak_frame = float(np.max(frame_rms))
+    thresh = peak_frame * (10.0 ** (-28.0 / 20.0))
+    active_frames = int(np.sum(frame_rms >= thresh))
+    active_sec = (active_frames * hop) / float(sample_rate)
+
+    # Full-clip power spectrum ratio in [low_lo, low_hi] vs [25 Hz, Nyquist]
+    centered = mono.astype(np.float64) - float(np.mean(mono, dtype=np.float64))
+    spec_power = np.abs(np.fft.rfft(centered)) ** 2
+    freqs = np.fft.rfftfreq(centered.size, d=1.0 / float(sample_rate))
+    audible_mask = freqs >= low_band_hz[0]
+    low_mask = (freqs >= low_band_hz[0]) & (freqs <= low_band_hz[1])
+    total_power = float(np.sum(spec_power[audible_mask])) + 1e-12
+    low_power = float(np.sum(spec_power[low_mask]))
+    low_ratio = low_power / total_power
+
+    metrics = {
+        "rms": round(rms, 6),
+        "low_energy_ratio": round(low_ratio, 4),
+        "active_sec": round(active_sec, 4),
+    }
+    ok = (
+        rms >= min_rms
+        and low_ratio >= min_low_energy_ratio
+        and active_sec >= min_active_sec
+    )
+    return ok, metrics
 
 
 @dataclass
@@ -335,6 +447,45 @@ class SerumHost:
             if spec.name in values:
                 self.set_param(spec, values[spec.name])
 
+    def load_preset_bytes(self, preset_bytes: bytes) -> bool:
+        """Load raw `.SerumPreset` bytes directly into Serum 2's VST3 `raw_state`."""
+        if self.backend != "pedalboard":
+            return False
+        if self._init_raw_state is None or not hasattr(self._plugin, "raw_state"):
+            return False
+        try:
+            from src.synth.serum_preset import serumpreset_to_raw_state
+
+            state_bytes = serumpreset_to_raw_state(preset_bytes, self._init_raw_state)
+            self._plugin.raw_state = state_bytes
+            return True
+        except Exception:
+            return False
+
+    def export_current_serumpreset_bytes(
+        self,
+        preset_name: str = "Predicted Bass",
+        author: str = "Serum Inverse Synth",
+        description: str = "Generated by Serum Inverse Synth",
+        sample_rate: int | None = None,
+    ) -> bytes:
+        """Flush Serum 2's current state and serialize it to DAW-loadable `.SerumPreset` bytes."""
+        if self.backend != "pedalboard" or not hasattr(self._plugin, "raw_state"):
+            raise RuntimeError(
+                "export_current_serumpreset_bytes requires pedalboard backend with raw_state."
+            )
+        from src.synth.serum_preset import raw_state_to_serumpreset
+
+        sr = int(sample_rate or self.sample_rate)
+        self._plugin([], duration=0.05, sample_rate=sr, reset=False)
+        raw_state = bytes(self._plugin.raw_state)
+        return raw_state_to_serumpreset(
+            raw_state,
+            preset_name=preset_name,
+            author=author,
+            description=description,
+        )
+
     def load_preset(self, preset_path: Path | str) -> bool:
         """Load a `.SerumPreset` or `.fxp` preset file into the VST3 instance.
 
@@ -348,18 +499,7 @@ class SerumHost:
         if self.backend == "pedalboard":
             suffix = path.suffix.lower()
             if suffix == ".serumpreset":
-                if self._init_raw_state is None or not hasattr(self._plugin, "raw_state"):
-                    return False
-                try:
-                    from src.synth.serum_preset import serumpreset_to_raw_state
-
-                    state_bytes = serumpreset_to_raw_state(
-                        path.read_bytes(), self._init_raw_state
-                    )
-                    self._plugin.raw_state = state_bytes
-                    return True
-                except Exception:
-                    return False
+                return self.load_preset_bytes(path.read_bytes())
 
             if suffix == ".vstpreset" and hasattr(self._plugin, "load_preset"):
                 try:

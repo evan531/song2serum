@@ -102,6 +102,9 @@ def _synth_config_from_dict(raw: dict[str, Any]) -> SynthConfig:
         preset_filter_keywords=tuple(
             str(k).lower() for k in raw.get("preset_filter_keywords", [])
         ),
+        preset_exclude_keywords=tuple(
+            str(k).lower() for k in raw.get("preset_exclude_keywords", [])
+        ),
     )
 
 
@@ -152,11 +155,18 @@ def load_inverse_synth_checkpoint(
     dropout = float(model_kwargs.get("dropout", 0.1))
     # Default to 1 when loading older V1 checkpoints that omitted `stem_stride`
     stem_stride = int(model_kwargs.get("stem_stride", 1))
+    raw_channels = model_kwargs.get("channels")
+    channels = (
+        tuple(int(c) for c in raw_channels)
+        if raw_channels is not None
+        else (32, 64, 128, 256)
+    )
 
     AudioEncoder, SerumParamHead, InverseSynthModel = _import_model_classes()
     encoder = AudioEncoder(
         sample_rate=cfg.audio_contract.sample_rate,
         latent_dim=latent_dim,
+        channels=channels,
         stem_stride=stem_stride,
     )
     head = SerumParamHead(

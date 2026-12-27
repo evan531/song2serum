@@ -444,7 +444,13 @@ def test_native_serumpreset_codec_roundtrip() -> None:
         _cbor_encode_text,
     )
 
-    # 1. JUCE base64 roundtrip
+    # 1. JUCE base64 roundtrip (vectorized across edge lengths and large payloads)
+    rng_b64 = np.random.default_rng(2026)
+    for n_bytes in (0, 1, 2, 3, 4, 5, 6, 17, 1024, 100_003):
+        raw = rng_b64.bytes(n_bytes)
+        enc = juce_b64_encode(raw)
+        assert enc.startswith(f"{n_bytes}.")
+        assert juce_b64_decode(enc) == raw
     sample_bytes = b"XferJson\x00hello-serum2-preset-bytes"
     assert juce_b64_decode(juce_b64_encode(sample_bytes)) == sample_bytes
 
@@ -752,6 +758,460 @@ def test_spectral_refinement_reduces_loss_monotonically(tmp_path: Path) -> None:
     assert res.final_loss < res.initial_loss
     assert res.accepted_steps >= 1
     assert res.improvement_pct > 10.0
+
+
+def _make_synthetic_serumpreset(
+    name: str,
+    osc_val: str = "osc_a",
+    flt_val: str = "flt_a",
+    fx_val: str = "fx_a",
+    global_val: str = "glob_a",
+) -> bytes:
+    from src.synth.serum_preset import (
+        _cbor_encode_text,
+        build_xfer_json,
+        rebuild_cbor_map,
+    )
+
+    cbor = rebuild_cbor_map(
+        [
+            _cbor_encode_text("FXRack0") + _cbor_encode_text(fx_val),
+            _cbor_encode_text("Global0") + _cbor_encode_text(global_val),
+            _cbor_encode_text("Oscillator0") + _cbor_encode_text(osc_val),
+            _cbor_encode_text("VoiceFilter0") + _cbor_encode_text(flt_val),
+            _cbor_encode_text("fileType") + _cbor_encode_text("SerumPreset"),
+            _cbor_encode_text("presetName") + _cbor_encode_text(name),
+        ]
+    )
+    return build_xfer_json(
+        {
+            "fileType": "SerumPreset",
+            "presetName": name,
+            "product": "Serum2",
+            "version": 7.0,
+        },
+        cbor,
+    )
+
+
+def test_cbor_preset_crossover_and_module_groups() -> None:
+    import hashlib
+
+    from src.synth.serum_preset import (
+        PRESET_MODULE_GROUPS,
+        crossover_serumpresets,
+        parse_xfer_json,
+    )
+
+    assert {"oscillators", "filters", "fx"}.issubset(PRESET_MODULE_GROUPS.keys())
+    preset_a = _make_synthetic_serumpreset("ParentA", "osc_A", "flt_A", "fx_A", "glob_A")
+    preset_b = _make_synthetic_serumpreset("ParentB", "osc_B", "flt_B", "fx_B", "glob_B")
+
+    hyb_fx = crossover_serumpresets(
+        preset_a, preset_b, ["fx"], preset_name="Hyb_FX", description="A x B fx"
+    )
+    hdr, _rest, zstd_frame, cbor = parse_xfer_json(hyb_fx)
+    assert hdr["presetName"] == "Hyb_FX"
+    assert hdr["hash"] == hashlib.md5(zstd_frame).hexdigest()
+    assert b"osc_A" in cbor and b"flt_A" in cbor and b"glob_A" in cbor
+    assert b"fx_B" in cbor and b"fx_A" not in cbor
+
+    hyb_osc_flt = crossover_serumpresets(
+        preset_a, preset_b, ["oscillators", "filters"], preset_name="Hyb_OF"
+    )
+    _, _, _, cbor2 = parse_xfer_json(hyb_osc_flt)
+    assert b"osc_B" in cbor2 and b"flt_B" in cbor2
+    assert b"fx_A" in cbor2 and b"glob_A" in cbor2
+
+    with pytest.raises(ValueError, match="Unknown preset module group"):
+        crossover_serumpresets(preset_a, preset_b, ["nonexistent_group"])
+
+
+def test_multidir_discovery_manifest_and_bass_quality_filter(tmp_path: Path) -> None:
+    from src.synth.host import evaluate_bass_audio_quality, load_preset_manifest
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    dir_a = tmp_path / "pack_a"
+    dir_b = tmp_path / "pack_b"
+    (dir_a / "Sustains").mkdir(parents=True)
+    (dir_b / "Factory").mkdir(parents=True)
+
+    p1 = dir_a / "Sustains" / "BS - Sustain Growl.SerumPreset"
+    p2 = dir_a / "Sustains" / "Legacy.fxp"
+    p3 = dir_b / "Factory" / "Wobble_Sub.SerumPreset"
+    p4 = dir_b / "Factory" / "SFX_Riser.SerumPreset"
+    for p in (p1, p2, p3, p4):
+        p.write_bytes(b"dummy")
+
+    found = discover_presets(
+        [dir_a, dir_b],
+        keywords=cfg.preset_filter_keywords,
+        exclude_keywords=cfg.preset_exclude_keywords,
+        extensions=[".serumpreset"],
+    )
+    assert found == sorted([p1, p3], key=lambda p: str(p).lower())
+
+    manifest = tmp_path / "catalog.json"
+    manifest.write_text(
+        json.dumps({"all_presets": [str(p1), str(p3), str(tmp_path / "missing.SerumPreset")]}),
+        encoding="utf-8",
+    )
+    loaded = load_preset_manifest(manifest)
+    assert loaded == [p1, p3]
+
+    sr = 44100
+    t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+    good_bass = (0.5 * np.sin(2.0 * np.pi * 65.41 * t) + 0.2 * np.sin(2.0 * np.pi * 196.23 * t)).astype(
+        np.float32
+    )
+    high_chime = (0.5 * np.sin(2.0 * np.pi * 4000.0 * t)).astype(np.float32)
+    tiny_click = np.zeros(2 * sr, dtype=np.float32)
+    tiny_click[: int(0.02 * sr)] = 0.8
+
+    ok_bass, m_bass = evaluate_bass_audio_quality(good_bass, sample_rate=sr)
+    ok_chime, m_chime = evaluate_bass_audio_quality(high_chime, sample_rate=sr)
+    ok_click, _ = evaluate_bass_audio_quality(tiny_click, sample_rate=sr)
+    assert ok_bass and m_bass["low_energy_ratio"] > 0.9
+    assert not ok_chime and m_chime["low_energy_ratio"] < 0.05
+    assert not ok_click
+
+
+def test_expand_preset_library_screening_hybridization_dedup_and_index(tmp_path: Path) -> None:
+    from src.synth.expand_presets import expand_preset_library
+    from src.synth.preset_index import build_preset_index
+    from src.synth.serum_preset import parse_xfer_json
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    sr = cfg.audio_contract.sample_rate
+    t = np.linspace(0.0, 2.0, cfg.audio_contract.num_samples, endpoint=False, dtype=np.float32)
+
+    presets_dir = tmp_path / "presets"
+    (presets_dir / "Bass").mkdir(parents=True)
+    (presets_dir / "Factory").mkdir(parents=True)
+    (presets_dir / "SFX").mkdir(parents=True)
+
+    p_bass1 = presets_dir / "Bass" / "BS - Deep Sub.SerumPreset"
+    p_bass2 = presets_dir / "Bass" / "Reese Growl.SerumPreset"
+    p_synth_good = presets_dir / "Factory" / "Fat Synth.SerumPreset"
+    p_synth_high = presets_dir / "Factory" / "Glass Chime.SerumPreset"
+    p_synth_organ = presets_dir / "Factory" / "OR - Leslie Organ.SerumPreset"
+    p_sfx = presets_dir / "SFX" / "Laser Riser.SerumPreset"
+
+    p_bass1.write_bytes(_make_synthetic_serumpreset("Deep Sub", "osc_sub", "flt_dark", "fx_clean"))
+    p_bass2.write_bytes(_make_synthetic_serumpreset("Reese Growl", "osc_reese", "flt_mid", "fx_dist"))
+    p_synth_good.write_bytes(_make_synthetic_serumpreset("Fat Synth", "osc_saw", "flt_bright", "fx_comp"))
+    p_synth_high.write_bytes(_make_synthetic_serumpreset("Glass Chime", "osc_chime", "flt_high", "fx_verb"))
+    p_synth_organ.write_bytes(_make_synthetic_serumpreset("Leslie Organ", "osc_sub", "flt_dark", "fx_clean"))
+    p_sfx.write_bytes(_make_synthetic_serumpreset("Laser Riser", "osc_sub", "flt_dark", "fx_clean"))
+
+    class MockExpansionHost:
+        def __init__(self) -> None:
+            self.backend = "pedalboard"
+            self.current_bytes: bytes = b""
+            self.params: dict[str, float] = {p.name: 0.5 for p in cfg.parameters}
+            self.params["filter_enable"] = 1.0
+            self.params["sub_enable"] = 1.0
+            self.params["osc_b_enable"] = 0.0
+            self.params["env1_attack"] = 0.02
+
+        def load_preset_bytes(self, data: bytes) -> bool:
+            self.current_bytes = bytes(data)
+            self.params = {p.name: 0.5 for p in cfg.parameters}
+            self.params["filter_enable"] = 1.0
+            self.params["sub_enable"] = 1.0
+            self.params["osc_b_enable"] = 0.0
+            self.params["env1_attack"] = 0.02
+            return True
+
+        def load_preset(self, path: Path) -> bool:
+            return self.load_preset_bytes(Path(path).read_bytes())
+
+        def get_schema_params(self, config: SynthConfig) -> dict[str, float]:
+            return dict(self.params)
+
+        def set_schema_params(self, config: SynthConfig, vals: dict[str, float]) -> None:
+            self.params.update(vals)
+
+        def export_current_serumpreset_bytes(
+            self,
+            preset_name: str = "Hybrid",
+            author: str = "Test",
+            description: str = "",
+            sample_rate: int | None = None,
+        ) -> bytes:
+            return self.current_bytes
+
+        def render_note(self, contract: AudioContract, normalize: bool = False) -> np.ndarray:
+            _, _, _, cbor = parse_xfer_json(self.current_bytes)
+            if b"osc_chime" in cbor:
+                return (0.4 * np.sin(2.0 * np.pi * 4200.0 * t)).astype(np.float32)
+
+            # Distinct harmonic & envelope signatures per module combination + knob state
+            cutoff = float(self.params.get("filter_cutoff", 0.5))
+            decay = float(self.params.get("env1_decay", 0.5))
+            warp = float(self.params.get("osc_a_warp_val", 0.5))
+            sig = 0.45 * np.sin(2.0 * np.pi * 65.41 * t)
+            if b"osc_reese" in cbor:
+                sig = sig + 0.35 * np.sin(2.0 * np.pi * 131.5 * t)
+            elif b"osc_saw" in cbor:
+                sig = sig + 0.30 * np.sin(2.0 * np.pi * 196.23 * t) + 0.25 * np.sin(2.0 * np.pi * 327.0 * t)
+            if b"flt_mid" in cbor:
+                sig = sig + (0.2 + 0.5 * cutoff) * np.sin(2.0 * np.pi * 650.0 * t)
+            elif b"flt_bright" in cbor:
+                sig = sig + (0.3 + 0.6 * cutoff) * np.sin(2.0 * np.pi * 1400.0 * t)
+            if b"fx_dist" in cbor:
+                sig = np.tanh(sig * (2.5 + 3.0 * warp))
+            elif b"fx_comp" in cbor:
+                sig = sig + 0.25 * np.sin(2.0 * np.pi * 2400.0 * t) * cutoff
+            env = np.exp(-t * (0.4 + 4.0 * (1.0 - decay))).astype(np.float32)
+            return (sig * env).astype(np.float32)
+
+    mock_host = MockExpansionHost()
+    out_dir = tmp_path / "expanded"
+    idx_out = tmp_path / "direct_acoustic.npz"
+
+    res = expand_preset_library(
+        config=cfg,
+        presets_dir=presets_dir,
+        output_dir=out_dir,
+        target_hybrids=4,
+        include_bass_capable_synths=True,
+        dedup_threshold=0.995,
+        workers=1,
+        seed=123,
+        save_acoustic_index=idx_out,
+        host=mock_host,  # type: ignore[arg-type]
+    )
+
+    assert len(res.real_bass_presets) == 2
+    assert len(res.bass_capable_synth_presets) == 1
+    assert res.bass_capable_synth_presets[0].name == "Fat Synth.SerumPreset"
+    assert len(res.hybrid_presets) >= 2
+    assert res.catalog_path.exists()
+    assert idx_out.exists()
+
+    # Verify saved catalog schema & direct acoustic PresetIndex alignment
+    catalog = json.loads(res.catalog_path.read_text(encoding="utf-8"))
+    assert len(catalog["all_presets"]) == len(res.all_presets)
+    for hyb in res.hybrid_presets:
+        assert hyb.exists()
+        assert str(hyb.resolve()) in catalog["hybrid_metadata"]
+        meta = catalog["hybrid_metadata"][str(hyb.resolve())]
+        assert meta["recipe"] in {"fx_swap", "filter_swap", "osc_swap", "dual_swap", "macro_knob_variant"}
+        assert meta["base_parent"]
+
+    direct_idx = PresetIndex.load(idx_out)
+    assert len(direct_idx) == len(res.all_presets)
+    assert direct_idx.metadata["embedder"] == "acoustic"
+
+    # Also verify preset_index.py indexes from --preset-manifest cleanly
+    rebuilt_idx = build_preset_index(
+        output_path=tmp_path / "rebuilt_acoustic.npz",
+        config=cfg,
+        embedder="acoustic",
+        preset_manifest=res.catalog_path,
+        host=mock_host,  # type: ignore[arg-type]
+        workers=1,
+    )
+    assert len(rebuilt_idx) == len(res.all_presets)
+    assert rebuilt_idx.metadata["preset_manifest"] == str(res.catalog_path)
+
+
+def test_dataset_gen_disjoint_split_clean_seeds_and_pitch_aug(tmp_path: Path) -> None:
+    import tarfile
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+
+    reals = [presets_dir / f"Real_Bass_{i}.SerumPreset" for i in range(4)]
+    hybs = [presets_dir / f"HYB_W00_0000{i}_FX.SerumPreset" for i in range(2)]
+    for p in reals + hybs:
+        p.write_bytes(b"preset")
+
+    catalog_path = tmp_path / "catalog.json"
+    catalog = {
+        "all_presets": [str(p.resolve()) for p in reals + hybs],
+        "hybrid_metadata": {
+            str(hybs[0].resolve()): {"recipe": "fx_swap", "base_parent": str(reals[0].resolve())},
+            str(hybs[1].resolve()): {"recipe": "filter_swap", "base_parent": str(reals[1].resolve())},
+        },
+    }
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+
+    class PitchAwareHost:
+        def __init__(self) -> None:
+            self.backend = "pedalboard"
+            self.cur_name = "init"
+
+        def load_preset(self, path: Path) -> bool:
+            self.cur_name = Path(path).name
+            return True
+
+        def get_schema_params(self, config: SynthConfig) -> dict[str, float]:
+            return {p.name: 0.4 for p in config.parameters}
+
+        def set_schema_params(self, config: SynthConfig, vals: dict[str, float]) -> None:
+            pass
+
+        def render_note(
+            self,
+            contract: AudioContract,
+            midi_note: int | None = None,
+            normalize: bool = False,
+        ) -> np.ndarray:
+            note = contract.target_midi_note if midi_note is None else int(midi_note)
+            t = np.linspace(0.0, contract.duration_sec, contract.num_samples, endpoint=False, dtype=np.float32)
+            return (0.4 * np.sin(2.0 * np.pi * midi_to_hz(note) * t)).astype(np.float32)
+
+    shards_dir = tmp_path / "shards"
+    with (
+        patch("src.synth.dataset_gen.encode_flac_bytes", side_effect=_fake_encode_flac),
+        patch("src.synth.dataset_gen.decode_flac_bytes", side_effect=_fake_decode_flac),
+    ):
+        stats = generate_sharded_dataset(
+            host=PitchAwareHost(),  # type: ignore[arg-type]
+            config=cfg,
+            output_dir=shards_dir,
+            preset_manifest=catalog_path,
+            num_samples=24,
+            samples_per_shard=12,
+            mutations_per_preset=4,
+            domain_rand_prob=0.5,
+            val_preset_fraction=0.35,
+            include_clean_seeds=True,
+            pitch_aug_prob=0.75,
+            midi_min=28,
+            midi_max=43,
+            seed=7,
+        )
+
+        assert stats.total_samples == 24
+        manifest = json.loads(stats.manifest_path.read_text(encoding="utf-8"))
+        assert manifest["preset_disjoint_split"] is True
+        assert manifest["train_shards"] and manifest["val_shards"]
+        assert manifest["include_clean_seeds"] is True
+        assert manifest["pitch_aug_prob"] == pytest.approx(0.75)
+
+        def _read_metas(shard_names: list[str]) -> list[dict]:
+            out = []
+            for sname in shard_names:
+                with tarfile.open(shards_dir / sname, "r") as tf:
+                    for m in tf.getmembers():
+                        if m.name.endswith(".json"):
+                            fh = tf.extractfile(m)
+                            assert fh is not None
+                            out.append(json.loads(fh.read().decode("utf-8")))
+            return out
+
+        train_metas = _read_metas(manifest["train_shards"])
+        val_metas = _read_metas(manifest["val_shards"])
+        train_presets_seen = {m["seed_preset"] for m in train_metas}
+        val_presets_seen = {m["seed_preset"] for m in val_metas}
+        assert not (train_presets_seen & val_presets_seen)
+
+        # Clean seed anchors must be dry + C2; mutated samples must include augmented MIDI notes
+        all_metas = train_metas + val_metas
+        clean_metas = [m for m in all_metas if m["is_clean_seed"]]
+        mut_metas = [m for m in all_metas if not m["is_clean_seed"]]
+        assert len(clean_metas) >= 2
+        assert all(m["midi_note"] == 36 and not m["domain_randomization"]["applied"] for m in clean_metas)
+        assert any(m["midi_note"] != 36 for m in mut_metas)
+        assert all(28 <= m["midi_note"] <= 43 for m in all_metas)
+
+        # split_shards honors manifest.json AND train_*/val_* fallback without manifest.json
+        t_shards, v_shards = split_shards(shards_dir, val_fraction=0.15, seed=42)
+        assert [p.name for p in t_shards] == manifest["train_shards"]
+        assert [p.name for p in v_shards] == manifest["val_shards"]
+
+        stats.manifest_path.unlink()
+        t_shards2, v_shards2 = split_shards(shards_dir, val_fraction=0.15, seed=42)
+        assert [p.name for p in t_shards2] == manifest["train_shards"]
+        assert [p.name for p in v_shards2] == manifest["val_shards"]
+
+
+def test_train_warmup_custom_channels_resume_and_history(tmp_path: Path) -> None:
+    from src.pipeline import load_inverse_synth_checkpoint
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    shards_dir = tmp_path / "shards"
+    ckpt_dir = tmp_path / "ckpt_custom"
+    rng = np.random.default_rng(55)
+
+    with (
+        patch("src.synth.dataset_gen.encode_flac_bytes", side_effect=_fake_encode_flac),
+        patch("src.synth.dataset_gen.decode_flac_bytes", side_effect=_fake_decode_flac),
+    ):
+        base_params = {p.name: 0.5 for p in cfg.parameters}
+        with TarShardWriter(shards_dir, samples_per_shard=2, prefix="train_w00") as w_tr:
+            for i in range(4):
+                vst_vals, cont, cat = mutate_parameters(base_params, cfg, rng)
+                audio = (0.3 * rng.standard_normal(cfg.audio_contract.num_samples)).astype(np.float32)
+                w_tr.write_sample(
+                    f"tr_{i:04d}",
+                    audio,
+                    cfg.audio_contract.sample_rate,
+                    {"sample_id": f"tr_{i:04d}", "continuous": cont, "categorical": cat, "params": vst_vals},
+                )
+        with TarShardWriter(shards_dir, samples_per_shard=2, prefix="val_w00") as w_va:
+            for i in range(2):
+                vst_vals, cont, cat = mutate_parameters(base_params, cfg, rng)
+                audio = (0.3 * rng.standard_normal(cfg.audio_contract.num_samples)).astype(np.float32)
+                w_va.write_sample(
+                    f"va_{i:04d}",
+                    audio,
+                    cfg.audio_contract.sample_rate,
+                    {"sample_id": f"va_{i:04d}", "continuous": cont, "categorical": cat, "params": vst_vals},
+                )
+
+        res = train(
+            shards_dir=shards_dir,
+            config_path=DEFAULT_CONFIG_PATH,
+            checkpoint_dir=ckpt_dir,
+            epochs=3,
+            batch_size=2,
+            lr=1e-3,
+            val_fraction=0.15,
+            num_workers=0,
+            latent_dim=64,
+            channels=(16, 32, 64, 128),
+            warmup_epochs=1,
+            device="cpu",
+            cache_mels=True,
+        )
+        assert res["best_checkpoint"].exists()
+        assert res["history_path"].exists()
+        hist = json.loads(res["history_path"].read_text(encoding="utf-8"))
+        assert hist["model_kwargs"]["channels"] == [16, 32, 64, 128]
+        assert len(hist["history"]) == 3
+        assert hist["split_mode"].startswith("preset-disjoint")
+
+        # Reload custom-channel checkpoint through pipeline helper
+        loaded_model, loaded_cfg = load_inverse_synth_checkpoint(res["best_checkpoint"], device="cpu")
+        assert loaded_cfg.instrument == "bass"
+        dummy_wav = torch.zeros((1, cfg.audio_contract.num_samples), dtype=torch.float32)
+        pred = loaded_model.predict_params(dummy_wav)
+        assert len(pred) == len(cfg.parameters)
+
+        # Resume training from saved checkpoint
+        res2 = train(
+            shards_dir=shards_dir,
+            config_path=DEFAULT_CONFIG_PATH,
+            checkpoint_dir=tmp_path / "ckpt_resumed",
+            epochs=1,
+            batch_size=2,
+            lr=5e-4,
+            val_fraction=0.15,
+            num_workers=0,
+            latent_dim=64,
+            channels=(16, 32, 64, 128),
+            warmup_epochs=3,  # must clamp safely for 1-epoch run
+            resume_from=res["best_checkpoint"],
+            device="cpu",
+            cache_mels=True,
+        )
+        assert res2["best_checkpoint"].exists()
+
 
 
 

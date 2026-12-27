@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import torch
@@ -32,6 +33,54 @@ def resolve_device(device_arg: str) -> torch.device:
     if device_arg == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device_arg)
+
+
+def parse_channels(value: str | Sequence[int]) -> tuple[int, ...]:
+    """Parse CNN channel widths from a comma-separated string or integer sequence."""
+    if isinstance(value, str):
+        parts = [tok.strip() for tok in value.split(",") if tok.strip()]
+        channels = tuple(int(tok) for tok in parts)
+    else:
+        channels = tuple(int(c) for c in value)
+    if not channels or any(c <= 0 for c in channels):
+        raise ValueError(
+            f"channels must be a non-empty sequence of positive integers, got {value!r}"
+        )
+    return channels
+
+
+def _detect_split_mode(
+    shards_dir: Path,
+    train_shards: list[Path],
+    val_shards: list[Path],
+    has_val_dataset: bool,
+) -> str:
+    if not val_shards:
+        return "random sample split" if has_val_dataset else "no validation split"
+
+    manifest_path = shards_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = None
+        if isinstance(manifest, dict):
+            raw_train = manifest.get("train_shards")
+            raw_val = manifest.get("val_shards")
+            if isinstance(raw_train, list) and isinstance(raw_val, list) and raw_train and raw_val:
+                m_train = sorted({Path(str(n)).name for n in raw_train})
+                m_val = sorted({Path(str(n)).name for n in raw_val})
+                if m_train == sorted(p.name for p in train_shards) and m_val == sorted(
+                    p.name for p in val_shards
+                ):
+                    return "preset-disjoint (manifest.json)"
+
+    if all(p.name.startswith("train_") for p in train_shards) and all(
+        p.name.startswith("val_") for p in val_shards
+    ):
+        return "preset-disjoint (train_*/val_* shards)"
+
+    return "random shard split"
 
 
 def _run_epoch(
@@ -227,10 +276,14 @@ def train(
     cache_mels: bool = False,
     stem_stride: int = 2,
     compile_model: bool = False,
+    channels: Sequence[int] | str = (32, 64, 128, 256),
+    warmup_epochs: int = 0,
+    resume_from: Path | str | None = None,
 ) -> dict[str, Any]:
     """Train `InverseSynthModel` on sharded FLAC + JSON datasets and save checkpoints."""
     set_seed(seed)
     dev = resolve_device(device)
+    resolved_channels = parse_channels(channels)
     use_amp = dev.type == "cuda"
     if use_amp:
         torch.backends.cudnn.benchmark = True
@@ -270,6 +323,17 @@ def train(
             train_dataset = full_dataset
             val_dataset = None
 
+    split_mode = _detect_split_mode(
+        Path(shards_dir),
+        train_shards=train_shards,
+        val_shards=val_shards,
+        has_val_dataset=(val_dataset is not None),
+    )
+    print(
+        f"Dataset split [{split_mode}]: "
+        f"train_shards={len(train_shards)} val_shards={len(val_shards)}"
+    )
+
     model_kwargs = {
         "sample_rate": config.audio_contract.sample_rate,
         "latent_dim": int(latent_dim),
@@ -277,10 +341,12 @@ def train(
         "hidden_dim": int(latent_dim),
         "dropout": float(dropout),
         "stem_stride": int(stem_stride),
+        "channels": list(resolved_channels),
     }
     encoder = AudioEncoder(
         sample_rate=model_kwargs["sample_rate"],
         latent_dim=model_kwargs["latent_dim"],
+        channels=resolved_channels,
         stem_stride=model_kwargs["stem_stride"],
         spec_augment=bool(spec_augment),
     )
@@ -292,6 +358,20 @@ def train(
         dropout=model_kwargs["dropout"],
     )
     raw_model = InverseSynthModel(encoder=encoder, head=head, config=config).to(dev)
+    if resume_from is not None:
+        resume_path = Path(resume_from)
+        if not resume_path.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
+        resume_ckpt = torch.load(str(resume_path), map_location=dev, weights_only=False)
+        if not isinstance(resume_ckpt, dict) or "model_state_dict" not in resume_ckpt:
+            raise ValueError(
+                f"Invalid checkpoint format in '{resume_path}': expected a dict containing 'model_state_dict'."
+            )
+        raw_model.load_state_dict(resume_ckpt["model_state_dict"])
+        print(
+            f"Loaded initial weights from {resume_path} "
+            f"(epoch={resume_ckpt.get('epoch', 'n/a')}, val_loss={resume_ckpt.get('val_loss', 'n/a')})"
+        )
     model: Any = raw_model
     if compile_model and dev.type == "cuda" and hasattr(torch, "compile"):
         print("Compiling InverseSynthModel with torch.compile()...")
@@ -369,9 +449,29 @@ def train(
         optimizer = torch.optim.AdamW(
             raw_model.parameters(), lr=lr, weight_decay=weight_decay
         )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(epochs, 1)
-    )
+
+    effective_warmup = min(max(int(warmup_epochs), 0), max(int(epochs) - 1, 0))
+    if effective_warmup > 0:
+        warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+            optimizer,
+            start_factor=0.1,
+            end_factor=1.0,
+            total_iters=effective_warmup,
+        )
+        cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(epochs - effective_warmup, 1),
+        )
+        scheduler: Any = torch.optim.lr_scheduler.SequentialLR(
+            optimizer,
+            schedulers=[warmup_scheduler, cosine_scheduler],
+            milestones=[effective_warmup],
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(epochs, 1)
+        )
+
     use_grad_scaler = use_amp and amp_dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_grad_scaler else None
 
@@ -388,6 +488,7 @@ def train(
         f"train_samples={len(train_dataset)} "
         f"val_samples={len(val_dataset) if val_dataset is not None else 0} | "
         f"continuous={config.num_continuous} categorical={config.num_categorical} | "
+        f"channels={list(resolved_channels)} warmup={effective_warmup} | "
         f"w_cont={continuous_weight:g} w_cat={categorical_weight:g} "
         f"ls={label_smoothing:g} drop={dropout:g} wd={weight_decay:g} "
         f"spec_aug={spec_augment} patience={patience}"
@@ -514,11 +615,26 @@ def train(
     for name, acc in sorted(per_param_metrics["categorical_acc"].items(), key=lambda kv: -kv[1]):
         print(f"  [cat ] {name:<24s} acc={acc:.3f}")
 
+    history_path = ckpt_dir / "training_history.json"
+    history_payload = {
+        "best_epoch": int(best_epoch),
+        "best_val_loss": float(best_val_loss),
+        "config_instrument": config.instrument,
+        "model_kwargs": model_kwargs,
+        "split_mode": split_mode,
+        "train_shards": [p.name for p in train_shards],
+        "val_shards": [p.name for p in val_shards],
+        "history": history,
+        "per_param_metrics": per_param_metrics,
+    }
+    history_path.write_text(json.dumps(history_payload, indent=2), encoding="utf-8")
+
     return {
         "best_val_loss": best_val_loss,
         "best_epoch": best_epoch,
         "best_checkpoint": best_path,
         "last_checkpoint": last_path,
+        "history_path": history_path,
         "history": history,
         "per_param_metrics": per_param_metrics,
     }
@@ -545,6 +661,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--latent-dim", type=int, default=256)
+    parser.add_argument(
+        "--channels",
+        type=str,
+        default="32,64,128,256",
+        help="Comma-separated AudioEncoder CNN stage channel widths (e.g. '32,64,128,256' or '48,96,192,384').",
+    )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=3,
+        help="Linear LR warmup epochs before cosine decay (default: 3).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Optional `.pt` checkpoint path to initialize model weights from before training.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
@@ -587,6 +721,9 @@ def main(argv: list[str] | None = None) -> int:
         cache_mels=args.cache_mels,
         stem_stride=args.stem_stride,
         compile_model=args.compile,
+        channels=parse_channels(args.channels),
+        warmup_epochs=args.warmup_epochs,
+        resume_from=args.resume,
     )
     print(
         f"Training complete. Best val_loss={result['best_val_loss']:.4f} | "

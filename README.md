@@ -11,16 +11,16 @@ A modular, 4-stage audio-to-Serum-2 inverse synthesizer. Given an input song or 
 
 1. **Stage 1 — Stem Extraction (`src/extractors/`)**
    - Abstract `StemExtractor` interface.
-   - V1 ships with `DemucsBassExtractor` (`htdemucs`) to isolate the bass stem from full mixes.
+   - V1 ships with `DemucsBassExtractor` (`htdemucs`) supporting `bass` and `bass_full` (`bass + highpass(other, 220 Hz)` to preserve synth bass mid/high growl harmonics).
 2. **Stage 2 — Normalization (`src/audio/normalize.py`)**
-   - `BassOneShotNormalizer` enforces the strict **Dry One-Shot Contract**:
-     - **44,100 Hz**, **2.0 seconds** (88,200 samples), **mono**, **peak-normalized** (`<= 1.0`), pitch-normalized to **C2 (MIDI 36)**.
-3. **Stage 3 — Neural Inverse Synth (`src/model/`)**
-   - `AudioEncoder` (Log-Mel spectrogram CNN) -> `SerumParamHead` (config-driven continuous + categorical heads) -> `InverseSynthModel`.
-   - Trained on Google Colab GPU from WebDataset-style `.tar` FLAC shards.
-4. **Stage 4 — Local Serum 2 Synthesis & Export (`src/synth/`)**
-   - `SerumHost` hosts `Serum2.vst3` locally on Windows via `pedalboard` (default) or `dawdreamer`.
-   - Generates sharded FLAC + JSON training datasets with seed preset mutation and domain randomization, and exports predicted presets + C2 preview WAVs.
+   - `BassOneShotNormalizer` auto-slices the cleanest single bass hit (or uses manual `--start-sec` / `--slice-duration`) and enforces the **Dry One-Shot Contract**:
+     - **44,100 Hz**, **2.0 seconds** (88,200 samples), **mono**, **peak-normalized** (`0.99`), optional polyphase pitch-normalization to **C2 (MIDI 36)** (or pitch-preserved with matched MIDI playback via `--no-pitch-shift`).
+3. **Stage 3 — Neural Inverse Synth & Preset Retrieval (`src/model/`)**
+   - `AudioEncoder` (Log-Mel spectrogram 2D ResNet) -> `SerumParamHead` (config-driven continuous + categorical heads) -> `InverseSynthModel`, trained on Google Colab GPU from `.tar` FLAC shards.
+   - `AcousticAudioEmbedder` (plus optional `ClapAudioEmbedder`) indexes your real `.SerumPreset` library for similarity retrieval so wavetables, LFO shapes, and FX racks are preserved.
+4. **Stage 4 — Local Serum 2 Synthesis, Refinement & Export (`src/synth/`)**
+   - `SerumHost` hosts `Serum2.vst3` locally on Windows via `pedalboard` (default) or `dawdreamer` with native `.SerumPreset` load & export (`serum_preset.py`).
+   - Optional closed-loop **Serum-in-the-Loop spectral refinement** (`refine.py`) tunes schema knobs, Macros 1–4, Filter 2, and FX main parameters directly against your target audio.
 
 ---
 
@@ -51,6 +51,7 @@ Copy-Item .env.example .env
 
 ```env
 SERUM_VST_PATH=C:\Program Files\Common Files\VST3\Serum2.vst3\Contents\x86_64-win\Serum2.vst3
+SERUM_PLUGIN_NAME=Serum 2
 PRESETS_DIR=C:\Users\evanp\OneDrive\Documents\Xfer\Serum 2 Presets\Presets
 DATASET_OUTPUT_DIR=data/shards
 CHECKPOINT_DIR=checkpoints
@@ -69,60 +70,164 @@ python -m src.synth.inspect_vst --match-config configs/bass_v1.json --write-indi
 To dump all exposed Serum 2 VST3 parameters to a file for reference:
 
 ```powershell
-python -m src.synth.inspect_vst --output serum2_params.json
+python -m src.synth.inspect_vst --output data/serum2_params.json
 ```
+
+---
+
+## Step 1b: Expand the Native `.SerumPreset` Library (Recommended)
+
+Screen your `PRESETS_DIR` for all explicit bass presets plus bass-capable Factory/pack synths, breed acoustically unique CBOR module hybrids (`Oscillator` / `VoiceFilter` / `FXRack` / `Macro` swaps verified live through Serum 2), write `data/expanded_presets/catalog.json`, and save an updated acoustic `PresetIndex` in a single parallel pass:
+
+```powershell
+python -m src.synth.expand_presets `
+  --config configs/bass_v1.json `
+  --output-dir data\expanded_presets `
+  --target-hybrids 1500 `
+  --dedup-threshold 0.975 `
+  --workers 6 `
+  --save-acoustic-index data\preset_index_acoustic.npz
+```
+
+*(Hybrid `.SerumPreset` files live in `data/expanded_presets/` and are gitignored.)*
 
 ---
 
 ## Step 2: Generate Sharded Training Dataset (Local Windows)
 
-Render mutated seed presets through Serum 2 into lossless FLAC + JSON `.tar` shards (never loose WAV files):
+Render mutated seed `.SerumPreset` files in parallel through Serum 2 into lossless FLAC + JSON `.tar` shards (never loose WAV files). Passing `--preset-manifest data\expanded_presets\catalog.json` uses the full expanded catalog with a **preset-disjoint train/val split** (`train_*.tar` / `val_*.tar`), clean seed anchors, and optional bass-register pitch augmentation (`--pitch-aug-prob 0.5`):
 
 ```powershell
 python -m src.synth.dataset_gen `
   --config configs/bass_v1.json `
-  --num-samples 25000 `
-  --samples-per-shard 2500 `
+  --preset-manifest data\expanded_presets\catalog.json `
+  --output-dir data\shards_30k `
+  --num-samples 30000 `
+  --samples-per-shard 2550 `
+  --mutations-per-preset 15 `
+  --val-preset-fraction 0.15 `
+  --include-clean-seeds `
+  --pitch-aug-prob 0.5 `
+  --midi-min 28 `
+  --midi-max 43 `
+  --workers 6 `
   --domain-rand-prob 0.35
 ```
 
-This writes `shard_00000.tar`, `shard_00001.tar`, ... and `manifest.json` to `DATASET_OUTPUT_DIR` (`data/shards/`).
+This writes `train_w*.tar`, `val_w*.tar`, and `manifest.json` to `data\shards_30k\` (~2.6 GB for 30k samples).
 
 ---
 
 ## Step 3: Train on Google Colab GPU
 
-1. Upload your `.tar` shards from `data/shards/` to Google Drive (e.g., `MyDrive/song2serum/data/shards/`).
-2. Open [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) in Google Colab with a GPU runtime (T4 / L4 / A100).
-3. Update the Drive paths in Cell 2 and run all cells. The notebook copies `.tar` shards to local Colab SSD (`/content/data/shards`) for fast I/O and runs:
+1. Upload your `.tar` shards **and `manifest.json`** from `data/shards_30k/` to Google Drive (e.g., `MyDrive/song2serum/data/shards/`).
+2. Open [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) in Google Colab with a GPU runtime (L4 / T4 / A100).
+3. Update the Drive paths in Cell 2 and run all cells. The notebook copies `.tar` shards + `manifest.json` to local Colab SSD (`/content/data/shards`), caches log-mel spectrograms in RAM, automatically respects preset-disjoint train/val splits, and runs:
 
 ```bash
 python -m src.model.train \
   --shards-dir /content/data/shards \
   --config configs/bass_v1.json \
   --checkpoint-dir "$DRIVE_CHECKPOINT_DIR" \
-  --epochs 50 \
-  --batch-size 64
+  --epochs 60 \
+  --batch-size 128 \
+  --patience 12 \
+  --warmup-epochs 3 \
+  --channels 32,64,128,256 \
+  --cache-mels
 ```
 
-4. Download `best.pt` from Google Drive into your local `checkpoints/` folder.
+4. Download `best.pt` from Google Drive into your local `checkpoints/` folder (full metrics are also saved to `training_history.json`).
 
 ---
 
-## Step 4: End-to-End Inference (Local Windows)
+## Step 4: Build or Rebuild the Local Preset Index (Recommended)
 
-Run all 4 stages on a full song to produce a Serum 2 preset, `.params.json` sidecar, normalized input one-shot WAV, and rendered C2 preview WAV:
+If you ran Step 1b with `--save-acoustic-index data\preset_index_acoustic.npz`, your acoustic index is already built. To rebuild it anytime from `catalog.json` (or directly from `PRESETS_DIR`):
+
+```powershell
+python -m src.synth.preset_index `
+  --preset-manifest data\expanded_presets\catalog.json `
+  --embedder acoustic `
+  --workers 6 `
+  --output data\preset_index_acoustic.npz
+```
+
+---
+
+## Step 5: End-to-End Inference (Local Windows)
+
+### A. Clean Solo Bass / Isolated Stem / One-Shot (Fastest & Cleanest)
+
+Use `--skip-separation` when your input is already a solo bass clip, bass bounce, or sample (skips Demucs). Using `--no-pitch-shift` keeps your input timbre untouched and plays Serum 2 at the detected MIDI note during refinement and preview rendering:
 
 ```powershell
 python -m src.pipeline `
-  --input path\to\song.wav `
+  --input "path\to\clean_bass.wav" `
+  --skip-separation `
+  --no-pitch-shift `
   --checkpoint checkpoints\best.pt `
-  --output outputs\pred.SerumPreset
+  --preset-index data\preset_index_acoustic.npz `
+  --blend 0.25 `
+  --refine-steps 80 `
+  --output outputs\predicted_clean_bass.SerumPreset
 ```
 
-Useful flags:
-- `--skip-separation`: Input is already an isolated bass stem or one-shot (skips Demucs).
-- `--no-preview`: Skip writing `*_input_oneshot.wav` and `*_preview.wav`.
+*(Tip: If you want pure preset retrieval + closed-loop refinement without neural knob blending, set `--blend 0.0` — you can also omit `--checkpoint` in that mode. If the input bass is very far from C2, try omitting `--no-pitch-shift` so Stage 2 polyphase-resamples it to C2 before matching.)*
+
+### B. Full Song Mix
+
+Use `--target bass_full` to isolate bass + synth-bass mid/high growl harmonics from a full track:
+
+```powershell
+python -m src.pipeline `
+  --input "path\to\song_clip.wav" `
+  --target bass_full `
+  --no-pitch-shift `
+  --checkpoint checkpoints\best.pt `
+  --preset-index data\preset_index_acoustic.npz `
+  --blend 0.25 `
+  --refine-steps 80 `
+  --output outputs\predicted_bass.SerumPreset
+```
+
+If automatic single-hit slicing picks the wrong spot in a busy clip, slice a specific note manually with `--start-sec` and `--slice-duration`:
+
+```powershell
+python -m src.pipeline `
+  --input "path\to\song_clip.wav" `
+  --target bass_full `
+  --no-pitch-shift `
+  --start-sec 0.25 `
+  --slice-duration 1.0 `
+  --checkpoint checkpoints\best.pt `
+  --preset-index data\preset_index_acoustic.npz `
+  --blend 0.25 `
+  --refine-steps 80 `
+  --output outputs\predicted_bass.SerumPreset
+```
+
+### Generated Output Files
+
+For `--output outputs\predicted_bass.SerumPreset`, the pipeline writes:
+- `predicted_bass.SerumPreset` — DAW-loadable native Serum 2 preset
+- `predicted_bass.params.json` — Predicted parameters, retrieved matches, and refinement metrics
+- `predicted_bass_input_oneshot.wav` — Normalized 2.0s input bass one-shot (what the model/refiner listened to)
+- `predicted_bass_preview.wav` — Final Serum 2 render of the exported preset (for direct A/B against `_input_oneshot.wav`)
+- `predicted_bass_preview_rank2.wav` / `_rank3.wav` — Runner-up retrieved preset previews
+- `predicted_bass_extracted_stem.wav` — Raw Stage 1 separated stem (when `--skip-separation` is not set)
+
+### Key CLI Flags
+
+- `--skip-separation`: Skip Demucs stem separation (use on solo bass stems or one-shots).
+- `--target {bass,bass_full}`: Stem extraction mode for full mixes (`bass_full` preserves synth bass upper harmonics).
+- `--no-pitch-shift` / `--pitch-shift-mode {resample,none,phase_vocoder}`: Keep original pitch (and match MIDI note in Stage 4) or pitch-shift to C2.
+- `--start-sec FLOAT` / `--slice-duration FLOAT`: Manually slice a specific bass hit (max 2.0s).
+- `--preset-index PATH`: Enable similarity retrieval from a `.npz` index (`data\preset_index_acoustic.npz`).
+- `--blend FLOAT`: Blend between retrieved preset knobs (`0.0`) and neural prediction (`1.0`, default `0.5`).
+- `--top-k INT`: Number of top retrieved presets to audition/compete in refinement (default `3`).
+- `--refine-steps INT`: Closed-loop Serum-in-the-Loop spectral refinement iterations (e.g., `60`–`100`; `0` disables).
+- `--no-preview`: Skip writing WAV preview files.
 - `--no-vst`: Predict parameters and write `.params.json` without loading `Serum2.vst3`.
 - `--pitch-backend {auto,basic-pitch,crepe,pyin,autocorr}`: Choose Stage 2 pitch detector.
 
@@ -133,7 +238,7 @@ Useful flags:
 ```text
 song2serum/
 ├── configs/
-│   └── bass_v1.json           # Config-driven V1 bass parameter schema
+│   └── bass_v1.json           # Config-driven V1 bass parameter schema (26 Serum 2 params)
 ├── notebooks/
 │   └── colab_train.ipynb      # Thin Google Colab GPU training runner
 ├── src/
@@ -141,8 +246,9 @@ song2serum/
 │   ├── pipeline.py            # End-to-end 4-stage InverseSynthPipeline + CLI
 │   ├── extractors/            # Stage 1: StemExtractor ABC & DemucsBassExtractor
 │   ├── audio/                 # Stage 2: BassOneShotNormalizer & contract validation
-│   ├── model/                 # Stage 3: AudioEncoder, SerumParamHead, InverseSynthModel, train.py
-│   └── synth/                 # Stage 4: SerumHost, inspect_vst.py, dataset_gen.py
+│   ├── model/                 # Stage 3: AudioEncoder, SerumParamHead, train.py, acoustic/CLAP embedders
+│   └── synth/                 # Stage 4: SerumHost, serum_preset.py, expand_presets.py, dataset_gen.py, preset_index.py, refine.py
+├── tests/                     # Automated pytest suite
 ├── .env.example
 └── pyproject.toml
 ```

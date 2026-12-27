@@ -20,7 +20,7 @@ import multiprocessing
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import numpy as np
 import torch
@@ -29,7 +29,12 @@ from src.audio.normalize import peak_normalize
 from src.config import AudioContract, DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
 from src.model.acoustic_encoder import AcousticAudioEmbedder
 from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
-from src.synth.host import SerumHost, SynthBackend, discover_presets
+from src.synth.host import (
+    SerumHost,
+    SynthBackend,
+    discover_presets,
+    load_preset_manifest,
+)
 
 EmbedderType = Literal["synth", "clap", "acoustic"]
 
@@ -450,6 +455,8 @@ def build_preset_index(
     embedder: EmbedderType = "synth",
     clap_model_id: str = DEFAULT_CLAP_MODEL_ID,
     clap_embedder: ClapAudioEmbedder | None = None,
+    extra_presets_dirs: Sequence[Path | str] | None = None,
+    preset_manifest: Path | str | None = None,
 ) -> PresetIndex:
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
     if embedder not in ("synth", "clap", "acoustic"):
@@ -510,11 +517,24 @@ def build_preset_index(
             )
 
     resolved_presets_dir = Path(presets_dir) if presets_dir is not None else env.presets_dir
-    keywords = cfg.preset_filter_keywords if use_keyword_filter else None
-    exclude_keywords = cfg.preset_exclude_keywords if use_keyword_filter else None
-    all_presets = discover_presets(
-        resolved_presets_dir, keywords=keywords, exclude_keywords=exclude_keywords
-    )
+    extra_dirs = [Path(d) for d in (extra_presets_dirs or []) if d is not None]
+    resolved_manifest = Path(preset_manifest) if preset_manifest is not None else None
+
+    if resolved_manifest is not None:
+        all_presets = load_preset_manifest(resolved_manifest)
+        source_desc = str(resolved_manifest)
+    else:
+        keywords = cfg.preset_filter_keywords if use_keyword_filter else None
+        exclude_keywords = cfg.preset_exclude_keywords if use_keyword_filter else None
+        search_dirs: list[Path] = [resolved_presets_dir, *extra_dirs]
+        all_presets = discover_presets(
+            search_dirs, keywords=keywords, exclude_keywords=exclude_keywords
+        )
+        source_desc = (
+            str(resolved_presets_dir)
+            if not extra_dirs
+            else ", ".join(str(d) for d in search_dirs)
+        )
 
     # Pre-skip legacy .fxp files when using pedalboard + Serum 2 so worker splits are even
     skipped_load = 0
@@ -533,8 +553,8 @@ def build_preset_index(
 
     if not presets:
         raise FileNotFoundError(
-            f"No loadable presets found in '{resolved_presets_dir}' "
-            f"(discovered={len(all_presets)}, keyword_filter={use_keyword_filter})."
+            f"No loadable presets found in '{source_desc}' "
+            f"(discovered={len(all_presets)}, keyword_filter={use_keyword_filter if resolved_manifest is None else False})."
         )
 
     indexed_paths: list[str] = []
@@ -797,7 +817,7 @@ def build_preset_index(
 
     if len(indexed_paths) == 0:
         raise RuntimeError(
-            f"Failed to index any presets from '{resolved_presets_dir}' "
+            f"Failed to index any presets from '{source_desc}' "
             f"(discovered={len(all_presets)}, skipped_load={skipped_load}, "
             f"skipped_silent={skipped_silent}, skipped_invalid={skipped_invalid})."
         )
@@ -817,7 +837,7 @@ def build_preset_index(
         "instrument": cfg.instrument,
         "schema_version": cfg.schema_version,
         "sample_rate": cfg.audio_contract.sample_rate,
-        "use_keyword_filter": use_keyword_filter,
+        "use_keyword_filter": use_keyword_filter if resolved_manifest is None else False,
         "num_discovered": len(all_presets),
         "num_indexed": len(indexed_paths),
         "unique_embeddings": unique_count,
@@ -825,6 +845,10 @@ def build_preset_index(
         "skipped_silent": skipped_silent,
         "skipped_invalid": skipped_invalid,
     }
+    if resolved_manifest is not None:
+        metadata["preset_manifest"] = str(resolved_manifest)
+    if extra_dirs:
+        metadata["extra_presets_dirs"] = [str(d) for d in extra_dirs]
     if embedder == "clap":
         metadata["clap_model_id"] = clap_model_id
 
@@ -870,6 +894,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Directory to scan recursively for `.SerumPreset` / `.fxp` files (defaults to PRESETS_DIR from .env).",
+    )
+    parser.add_argument(
+        "--extra-presets-dir",
+        action="append",
+        type=Path,
+        default=None,
+        help="Additional preset directory to scan recursively (may be repeated).",
+    )
+    parser.add_argument(
+        "--preset-manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON catalog/manifest file (e.g. data/expanded_presets/catalog.json) listing presets to index.",
     )
     parser.add_argument(
         "--config",
@@ -951,6 +988,8 @@ def main(argv: list[str] | None = None) -> int:
         encode_batch_size=args.encode_batch_size,
         embedder=args.embedder,
         clap_model_id=args.clap_model,
+        extra_presets_dirs=args.extra_presets_dir,
+        preset_manifest=args.preset_manifest,
     )
     print(
         f"Saved PresetIndex with {len(index)} presets "

@@ -17,11 +17,27 @@
     "reese",
     "growl",
     "wub",
+    "wobble",
     "808",
     "donk",
     "neuro",
     "acid",
-    "riddim"
+    "riddim",
+    "dubstep",
+    "tearout",
+    "sustain",
+    "sus -",
+    "sus_",
+    "bs -",
+    "bs_",
+    "ba -",
+    "ba_",
+    "yoi",
+    "filth",
+    "stomp",
+    "hoover",
+    "moog",
+    "slap"
   ],
   "preset_exclude_keywords": [
     "sfx",
@@ -37,7 +53,10 @@
     "hat",
     "perc",
     "vocal",
-    "vox"
+    "vox",
+    "ambience",
+    "atmosphere",
+    "loop"
   ],
   "parameters": [
     {
