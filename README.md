@@ -129,12 +129,16 @@ python -m src.model.train \
   --shards-dir /content/data/shards \
   --config configs/bass_v1.json \
   --checkpoint-dir "$DRIVE_CHECKPOINT_DIR" \
-  --epochs 60 \
-  --batch-size 128 \
-  --patience 12 \
+  --epochs 35 \
+  --batch-size 256 \
+  --patience 10 \
   --warmup-epochs 3 \
+  --weight-decay 0.01 \
+  --dropout 0.35 \
+  --conv-dropout 0.15 \
   --channels 32,64,128,256 \
-  --cache-mels
+  --cache-mels \
+  --compile
 ```
 
 4. Download `best.pt` from Google Drive into your local `checkpoints/` folder (full metrics are also saved to `training_history.json`).

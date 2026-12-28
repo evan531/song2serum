@@ -360,6 +360,22 @@ class CachedMelDataset(Dataset[dict[str, Any]]):
             total_bytes += tensor.numel() * tensor.element_size()
         return total_bytes / (1024.0 * 1024.0)
 
+    @property
+    def storage_device(self) -> torch.device:
+        """Device currently holding the cached Mel & target tensors (`cpu` or `cuda`)."""
+        return self.mels.device
+
+    def to(self, device: torch.device | str) -> "CachedMelDataset":
+        """Move cached spectrograms and targets to `device` (e.g. GPU VRAM for zero-copy epochs)."""
+        target = torch.device(device)
+        self.mels = self.mels.to(target, non_blocking=(target.type == "cuda"))
+        self.continuous = self.continuous.to(target, non_blocking=(target.type == "cuda"))
+        self.categorical = {
+            k: v.to(target, non_blocking=(target.type == "cuda"))
+            for k, v in self.categorical.items()
+        }
+        return self
+
     def __len__(self) -> int:
         return len(self.sample_ids)
 
@@ -380,8 +396,8 @@ class CachedMelDataset(Dataset[dict[str, Any]]):
         """Yield vectorized batches directly via one tensor slice per batch.
 
         Eliminates per-sample Python `__getitem__` and `default_collate` overhead.
-        Keeps `audio` in its cached storage dtype (e.g. `float16`) so callers can
-        transfer compact tensors to GPU and cast to `float32` on device.
+        Keeps `audio` in its cached storage dtype (e.g. `float16`) and on its storage
+        device (CPU or GPU VRAM) so callers avoid redundant copies.
         """
         if batch_size <= 0:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size}")
@@ -389,11 +405,12 @@ class CachedMelDataset(Dataset[dict[str, Any]]):
         if n == 0:
             return
 
-        perm = (
-            torch.randperm(n, generator=generator)
-            if shuffle
-            else torch.arange(n, dtype=torch.long)
-        )
+        dev = self.mels.device
+        if shuffle:
+            gen = generator if (generator is not None and generator.device == dev) else None
+            perm = torch.randperm(n, device=dev, generator=gen)
+        else:
+            perm = torch.arange(n, dtype=torch.long, device=dev)
         for start in range(0, n, batch_size):
             idx = perm[start : start + batch_size]
             yield {

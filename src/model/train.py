@@ -109,14 +109,26 @@ def _run_epoch(
     with context:
         for batch in loader:
             raw_audio = batch["audio"]
-            is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
-            audio = raw_audio.to(device, non_blocking=is_pinned).float()
+            if raw_audio.device == device:
+                audio = raw_audio.float()
+            else:
+                is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
+                audio = raw_audio.to(device, non_blocking=is_pinned).float()
+            raw_cont = batch["continuous"]
             targets = {
-                "continuous": batch["continuous"].to(
-                    device, non_blocking=(device.type == "cuda" and batch["continuous"].is_pinned())
+                "continuous": (
+                    raw_cont
+                    if raw_cont.device == device
+                    else raw_cont.to(
+                        device, non_blocking=(device.type == "cuda" and raw_cont.is_pinned())
+                    )
                 ),
                 "categorical": {
-                    k: v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
+                    k: (
+                        v
+                        if v.device == device
+                        else v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
+                    )
                     for k, v in batch["categorical"].items()
                 },
             }
@@ -209,25 +221,37 @@ def _evaluate_per_param(
 
     for batch in loader:
         raw_audio = batch["audio"]
-        is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
-        audio = raw_audio.to(device, non_blocking=is_pinned).float()
+        if raw_audio.device == device:
+            audio = raw_audio.float()
+        else:
+            is_pinned = raw_audio.is_pinned() if device.type == "cuda" else False
+            audio = raw_audio.to(device, non_blocking=is_pinned).float()
         preds = model(audio, is_mel=is_mel)
         b = int(audio.shape[0])
 
         cat_targets = {
-            k: v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
+            k: (
+                v
+                if v.device == device
+                else v.to(device, non_blocking=(device.type == "cuda" and v.is_pinned()))
+            )
             for k, v in batch["categorical"].items()
         }
+        targ_c_all = batch["continuous"].to(device=device, dtype=torch.float32) if cont_specs else None
+        cont_index = {spec.name: idx for idx, spec in enumerate(cont_specs)}
 
-        if cont_specs:
+        if cont_specs and targ_c_all is not None:
             pred_c = preds["continuous"].float()
-            targ_c = batch["continuous"].to(device=device, dtype=torch.float32)
-            sq = (pred_c - targ_c).pow(2)
+            sq = (pred_c - targ_c_all).pow(2)
             for idx, spec in enumerate(cont_specs):
+                mask = torch.ones(b, device=device, dtype=torch.float32)
                 if spec.gated_by and spec.gated_by in cat_targets:
-                    mask = (cat_targets[spec.gated_by] > 0).float()
-                else:
-                    mask = torch.ones(b, device=device, dtype=torch.float32)
+                    mask = mask * (cat_targets[spec.gated_by] > 0).float()
+                if spec.active_when is not None:
+                    cond_name, cond_thresh = spec.active_when
+                    cond_idx = cont_index.get(cond_name)
+                    if cond_idx is not None:
+                        mask = mask * (targ_c_all[:, cond_idx] > float(cond_thresh)).float()
                 cont_sq_sum[spec.name] += float((sq[:, idx] * mask).sum().item())
                 cont_count[spec.name] += float(mask.sum().item())
 
@@ -235,10 +259,14 @@ def _evaluate_per_param(
             logits = preds["categorical"][spec.name]
             targ_cls = cat_targets[spec.name]
             pred_cls = logits.argmax(dim=-1)
+            mask_b = torch.ones(b, device=device, dtype=torch.bool)
             if spec.gated_by and spec.gated_by in cat_targets:
-                mask_b = cat_targets[spec.gated_by] > 0
-            else:
-                mask_b = torch.ones(b, device=device, dtype=torch.bool)
+                mask_b = mask_b & (cat_targets[spec.gated_by] > 0)
+            if spec.active_when is not None and targ_c_all is not None:
+                cond_name, cond_thresh = spec.active_when
+                cond_idx = cont_index.get(cond_name)
+                if cond_idx is not None:
+                    mask_b = mask_b & (targ_c_all[:, cond_idx] > float(cond_thresh))
             cat_correct[spec.name] += int(((pred_cls == targ_cls) & mask_b).sum().item())
             cat_count[spec.name] += int(mask_b.sum().item())
 
@@ -261,19 +289,21 @@ def train(
     epochs: int = 50,
     batch_size: int = 32,
     lr: float = 3e-4,
-    weight_decay: float = 1e-3,
-    dropout: float = 0.25,
+    weight_decay: float = 1e-2,
+    dropout: float = 0.35,
+    conv_dropout: float = 0.0,
     continuous_weight: float = 10.0,
     categorical_weight: float = 1.0,
     label_smoothing: float = 0.1,
     spec_augment: bool = True,
-    patience: int = 8,
+    patience: int = 10,
     val_fraction: float = 0.15,
     num_workers: int = 2,
     latent_dim: int = 256,
     seed: int = 42,
     device: str = "auto",
     cache_mels: bool = False,
+    cache_mels_device: str = "auto",
     stem_stride: int = 2,
     compile_model: bool = False,
     channels: Sequence[int] | str = (32, 64, 128, 256),
@@ -340,6 +370,7 @@ def train(
         "condition_dim": 0,
         "hidden_dim": int(latent_dim),
         "dropout": float(dropout),
+        "conv_dropout": float(conv_dropout),
         "stem_stride": int(stem_stride),
         "channels": list(resolved_channels),
     }
@@ -349,6 +380,7 @@ def train(
         channels=resolved_channels,
         stem_stride=model_kwargs["stem_stride"],
         spec_augment=bool(spec_augment),
+        conv_dropout=model_kwargs["conv_dropout"],
     )
     head = SerumParamHead(
         config=config,
@@ -404,8 +436,21 @@ def train(
             )
             total_cache_mb += val_dataset.memory_mb
         cache_elapsed = time.perf_counter() - t0
+        cache_storage = "CPU RAM"
+        if dev.type == "cuda" and cache_mels_device in ("auto", "cuda"):
+            cache_bytes = total_cache_mb * 1024.0 * 1024.0
+            try:
+                free_vram, _total_vram = torch.cuda.mem_get_info(dev)
+            except Exception:
+                free_vram = 0
+            fits_vram = free_vram >= max(cache_bytes * 3.0, cache_bytes + 2.0 * (1024.0 ** 3))
+            if cache_mels_device == "cuda" or fits_vram:
+                train_dataset.to(dev)
+                if isinstance(val_dataset, CachedMelDataset):
+                    val_dataset.to(dev)
+                cache_storage = "GPU VRAM"
         print(
-            f"Cached Log-Mel spectrograms in RAM: {total_cache_mb:.1f} MB "
+            f"Cached Log-Mel spectrograms in {cache_storage}: {total_cache_mb:.1f} MB "
             f"in {cache_elapsed:.1f}s"
         )
         loader_workers = 0
@@ -481,7 +526,12 @@ def train(
     best_path = ckpt_dir / "best.pt"
     last_path = ckpt_dir / "last.pt"
     history: list[dict[str, Any]] = []
-    batch_gen = torch.Generator().manual_seed(seed)
+    gen_device = (
+        train_dataset.storage_device
+        if isinstance(train_dataset, CachedMelDataset)
+        else torch.device("cpu")
+    )
+    batch_gen = torch.Generator(device=gen_device).manual_seed(seed)
 
     print(
         f"Training InverseSynthModel on {dev} | "
@@ -490,11 +540,12 @@ def train(
         f"continuous={config.num_continuous} categorical={config.num_categorical} | "
         f"channels={list(resolved_channels)} warmup={effective_warmup} | "
         f"w_cont={continuous_weight:g} w_cat={categorical_weight:g} "
-        f"ls={label_smoothing:g} drop={dropout:g} wd={weight_decay:g} "
-        f"spec_aug={spec_augment} patience={patience}"
+        f"ls={label_smoothing:g} drop={dropout:g} conv_drop={conv_dropout:g} "
+        f"wd={weight_decay:g} spec_aug={spec_augment} patience={patience}"
     )
 
     for epoch in range(1, epochs + 1):
+        t_ep = time.perf_counter()
         if isinstance(train_dataset, CachedMelDataset):
             train_batches: Iterable[dict[str, Any]] = train_dataset.iter_batches(
                 batch_size=batch_size, shuffle=True, generator=batch_gen
@@ -549,8 +600,9 @@ def train(
         }
         history.append(record)
 
+        ep_sec = time.perf_counter() - t_ep
         print(
-            f"Epoch {epoch:03d}/{epochs:03d} | lr={current_lr:.2e} | "
+            f"Epoch {epoch:03d}/{epochs:03d} ({ep_sec:.1f}s) | lr={current_lr:.2e} | "
             f"train_loss={train_metrics['loss']:.4f} "
             f"(mse={train_metrics['continuous_mse']:.4f}, ce={train_metrics['categorical_ce']:.4f}, "
             f"acc={train_metrics['categorical_acc']:.3f}) | "
@@ -648,15 +700,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shards-dir", type=Path, default=env.dataset_output_dir)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--checkpoint-dir", type=Path, default=env.checkpoint_dir)
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-3)
-    parser.add_argument("--dropout", type=float, default=0.25)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--dropout", type=float, default=0.35)
+    parser.add_argument(
+        "--conv-dropout",
+        type=float,
+        default=0.15,
+        help="2D spatial dropout after CNN stages to curb preset memorization (default: 0.15).",
+    )
     parser.add_argument("--continuous-weight", type=float, default=10.0)
     parser.add_argument("--categorical-weight", type=float, default=1.0)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--patience", type=int, default=8)
+    parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--no-spec-augment", action="store_true")
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--num-workers", type=int, default=2)
@@ -684,7 +742,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cache-mels",
         action="store_true",
-        help="Precompute and cache Log-Mel spectrograms in RAM before training.",
+        help="Precompute and cache Log-Mel spectrograms before training (auto-stored in GPU VRAM if headroom allows).",
+    )
+    parser.add_argument(
+        "--cache-mels-device",
+        choices=["auto", "cuda", "cpu"],
+        default="auto",
+        help="Where to store cached Log-Mel tensors when --cache-mels is set (default: auto).",
     )
     parser.add_argument(
         "--stem-stride",
@@ -708,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         weight_decay=args.weight_decay,
         dropout=args.dropout,
+        conv_dropout=args.conv_dropout,
         continuous_weight=args.continuous_weight,
         categorical_weight=args.categorical_weight,
         label_smoothing=args.label_smoothing,
@@ -719,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
         cache_mels=args.cache_mels,
+        cache_mels_device=args.cache_mels_device,
         stem_stride=args.stem_stride,
         compile_model=args.compile,
         channels=parse_channels(args.channels),
