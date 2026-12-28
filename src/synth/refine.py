@@ -28,7 +28,7 @@ import torch
 
 from src.audio.normalize import pad_or_trim, peak_normalize, to_mono_float32
 from src.config import AudioContract, ParamSpec, SynthConfig
-from src.model.acoustic_encoder import _align_to_onset
+from src.model.acoustic_encoder import _align_to_onset, compute_modulation_descriptor
 from src.model.encoder import build_mel_filterbank
 from src.synth.host import SerumHost
 
@@ -85,6 +85,7 @@ class RefinementResult:
     best_audio: np.ndarray
     extra_params: dict[str, float] = field(default_factory=dict)
     render_midi_note: int | None = None
+    render_note_duration_sec: float | None = None
 
 
 class MultiResolutionSpectralDistance:
@@ -113,6 +114,9 @@ class MultiResolutionSpectralDistance:
     _ACTIVE_THRESHOLD_DB: float = -28.0
     _MIN_ACTIVE_SEC: float = 0.25
     _MAX_ACTIVE_SEC: float = 1.6
+    _TAIL_PAD_SEC: float = 0.35
+    _GROWL_F_MIN_HZ: float = 250.0
+    _GROWL_N_MELS: int = 40
 
     def __init__(
         self,
@@ -137,13 +141,20 @@ class MultiResolutionSpectralDistance:
         target_mono = _align_to_onset(target_mono, self.sample_rate)
         self.active_end_samples: int = self._detect_active_end(target_mono)
         self.active_duration_sec: float = self.active_end_samples / float(self.sample_rate)
+        # Include a short post-note tail window so sustained/ringing tails are penalized
+        # once Serum's MIDI note duration is matched to `active_duration_sec`.
+        tail_samples = int(round(self._TAIL_PAD_SEC * self.sample_rate))
+        self.score_end_samples: int = min(
+            int(target_mono.shape[0]),
+            self.active_end_samples + tail_samples,
+        )
 
-        target_act = pad_or_trim(target_mono, self.active_end_samples)
+        target_act = pad_or_trim(target_mono, self.score_end_samples)
         peak = float(np.max(np.abs(target_act)))
         if peak > 1e-7:
             target_act = (target_act / peak).astype(np.float32, copy=False)
 
-        # Precompute STFT windows, Mel filterbanks, and 4-band frequency slices
+        # Precompute STFT windows, Mel filterbanks, >250 Hz growl filterbank, and 4-band slices
         self._windows: list[torch.Tensor] = []
         self._mel_bases: list[torch.Tensor] = []
         nyquist = self.sample_rate / 2.0
@@ -160,8 +171,17 @@ class MultiResolutionSpectralDistance:
                 )
             )
 
-        coarse_n_fft = self._SCALES[-1][0]
+        coarse_n_fft, coarse_hop, _ = self._SCALES[-1]
+        self._coarse_frame_rate_hz: float = float(self.sample_rate) / float(coarse_hop)
+        self._growl_mel_basis: torch.Tensor = build_mel_filterbank(
+            sample_rate=self.sample_rate,
+            n_fft=coarse_n_fft,
+            n_mels=self._GROWL_N_MELS,
+            f_min=min(self._GROWL_F_MIN_HZ, f_max * 0.5),
+            f_max=f_max,
+        )
         freqs = np.linspace(0.0, nyquist, coarse_n_fft // 2 + 1, dtype=np.float64)
+        self._growl_freq_mask = (freqs >= self._GROWL_F_MIN_HZ) & (freqs <= f_max)
         self._band_slices: list[tuple[int, int]] = []
         for idx, (f_lo, f_hi) in enumerate(self._BAND_EDGES_HZ):
             hi_bound = min(f_hi, nyquist)
@@ -175,10 +195,10 @@ class MultiResolutionSpectralDistance:
                 self._band_slices.append((0, 0))
 
         self._env_edges = np.linspace(
-            0, self.active_end_samples, self._ENV_BINS + 1, dtype=np.int64
+            0, self.score_end_samples, self._ENV_BINS + 1, dtype=np.int64
         )
 
-        # Precompute target features across all scales, bands, and envelope
+        # Precompute target features across all scales, bands, >250 Hz growl, modulation, and envelope
         with torch.no_grad():
             (
                 self._target_mel_dbs,
@@ -186,6 +206,10 @@ class MultiResolutionSpectralDistance:
                 self._target_log_mag_norms,
                 self._target_band_lin,
                 self._target_band_log,
+                self._target_growl_mel_db,
+                self._target_growl_env,
+                self._target_growl_mod,
+                self._target_growl_gate,
             ) = self._extract_spectral_features(target_act)
         self._target_env_lin, self._target_env_db = self._extract_envelope(target_act)
 
@@ -234,6 +258,10 @@ class MultiResolutionSpectralDistance:
         list[float],
         np.ndarray,
         np.ndarray,
+        torch.Tensor,
+        np.ndarray,
+        np.ndarray,
+        float,
     ]:
         wav_base = torch.from_numpy(np.ascontiguousarray(active_audio, dtype=np.float32))
         n_act = int(wav_base.shape[0])
@@ -285,7 +313,40 @@ class MultiResolutionSpectralDistance:
             band_lin = np.full(len(self._band_slices), 0.25, dtype=np.float32)
         band_log = (np.log10(band_lin.astype(np.float64) + 1e-4) / 4.0).astype(np.float32)
 
-        return mel_dbs, log_mags, log_mag_norms, band_lin, band_log
+        # Independently normalized >250 Hz growl-band Mel + temporal envelope + modulation spectrum
+        growl_mel = torch.matmul(self._growl_mel_basis, coarse_power)
+        growl_peak = growl_mel.max().clamp_min(1e-10)
+        growl_mel_db = 10.0 * torch.log10((growl_mel / growl_peak).clamp_min(1e-6))
+
+        coarse_np = coarse_power.numpy()
+        growl_frame_power = np.sum(coarse_np[self._growl_freq_mask], axis=0, dtype=np.float64)
+        growl_ratio = float(np.sum(growl_frame_power)) / (total_band_energy + 1e-12)
+        growl_gate = float(np.clip((np.log10(growl_ratio + 1e-7) + 4.5) / 2.5, 0.0, 1.0))
+
+        growl_frame_rms = np.sqrt(np.maximum(growl_frame_power, 0.0) + 1e-12)
+        g_edges = np.linspace(0, growl_frame_rms.size, self._ENV_BINS + 1, dtype=np.int64)
+        g_env = np.empty(self._ENV_BINS, dtype=np.float64)
+        for i in range(self._ENV_BINS):
+            gs = int(g_edges[i])
+            ge = max(gs + 1, int(g_edges[i + 1]))
+            seg = growl_frame_rms[gs : min(ge, growl_frame_rms.size)]
+            g_env[i] = float(np.mean(seg)) if seg.size else 0.0
+        g_env_norm = (g_env / (float(np.max(g_env)) + 1e-10)).astype(np.float32)
+        growl_mod = compute_modulation_descriptor(
+            growl_frame_rms, frame_rate_hz=self._coarse_frame_rate_hz
+        )
+
+        return (
+            mel_dbs,
+            log_mags,
+            log_mag_norms,
+            band_lin,
+            band_log,
+            growl_mel_db,
+            g_env_norm,
+            growl_mod,
+            growl_gate,
+        )
 
     def _extract_envelope(self, active_audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         sq = active_audio.astype(np.float64) * active_audio.astype(np.float64)
@@ -315,16 +376,24 @@ class MultiResolutionSpectralDistance:
             return _INVALID_NON_FINITE_LOSS
 
         cand_mono = _align_to_onset(cand_mono, self.sample_rate)
-        cand_act = pad_or_trim(cand_mono, self.active_end_samples)
+        cand_act = pad_or_trim(cand_mono, self.score_end_samples)
         peak = float(np.max(np.abs(cand_act)))
         if peak < 1e-7:
             return _INVALID_SILENT_LOSS
         cand_act = (cand_act / peak).astype(np.float32, copy=False)
 
         with torch.no_grad():
-            cand_mel_dbs, cand_log_mags, _norms, cand_band_lin, cand_band_log = (
-                self._extract_spectral_features(cand_act)
-            )
+            (
+                cand_mel_dbs,
+                cand_log_mags,
+                _norms,
+                cand_band_lin,
+                cand_band_log,
+                cand_growl_mel_db,
+                cand_growl_env,
+                cand_growl_mod,
+                _cand_growl_gate,
+            ) = self._extract_spectral_features(cand_act)
             mel_l1_sum = 0.0
             sc_sum = 0.0
             for idx in range(len(self._SCALES)):
@@ -336,6 +405,10 @@ class MultiResolutionSpectralDistance:
                     torch.linalg.norm(cand_log_mags[idx] - self._target_log_mags[idx]).item()
                 )
                 sc_sum += diff_norm / (self._target_log_mag_norms[idx] + 1e-6)
+            loss_growl_mel = (
+                float(torch.mean(torch.abs(cand_growl_mel_db - self._target_growl_mel_db)).item())
+                / 60.0
+            )
 
         n_scales = float(len(self._SCALES))
         loss_mel = mel_l1_sum / n_scales
@@ -350,7 +423,19 @@ class MultiResolutionSpectralDistance:
         env_db_l1 = float(np.mean(np.abs(cand_env_db - self._target_env_db)))
         loss_env = 0.5 * env_lin_l1 + 0.5 * env_db_l1
 
-        total = 1.0 * loss_mel + 0.5 * loss_sc + 0.6 * loss_bands + 0.4 * loss_env
+        loss_growl_env = float(np.mean(np.abs(cand_growl_env - self._target_growl_env)))
+        loss_growl_mod = float(np.mean(np.abs(cand_growl_mod - self._target_growl_mod)))
+        growl_loss = (
+            0.9 * loss_growl_mel + 0.55 * loss_growl_env + 0.55 * loss_growl_mod
+        )
+
+        total = (
+            1.0 * loss_mel
+            + 0.45 * loss_sc
+            + 0.45 * loss_bands
+            + 0.35 * loss_env
+            + self._target_growl_gate * growl_loss
+        )
         return float(total) if math.isfinite(total) else _INVALID_NON_FINITE_LOSS
 
 
@@ -387,18 +472,27 @@ def _render_candidate(
     host: SerumHost,
     contract: AudioContract,
     midi_note: int | None = None,
+    note_duration_sec: float | None = None,
 ) -> tuple[np.ndarray, bool, float]:
     """Render raw audio from `host`, check finiteness & raw RMS, and return peak-normalized clip."""
     try:
         try:
             raw = host.render_note(
-                contract=contract, midi_note=midi_note, normalize=False
+                contract=contract,
+                midi_note=midi_note,
+                note_duration_sec=note_duration_sec,
+                normalize=False,
             )
         except TypeError:
             try:
-                raw = host.render_note(contract=contract, normalize=False)
+                raw = host.render_note(
+                    contract=contract, midi_note=midi_note, normalize=False
+                )
             except TypeError:
-                raw = host.render_note(contract=contract)
+                try:
+                    raw = host.render_note(contract=contract, normalize=False)
+                except TypeError:
+                    raw = host.render_note(contract=contract)
     except Exception:
         return np.zeros(contract.num_samples, dtype=np.float32), False, 0.0
 
@@ -417,10 +511,14 @@ def _evaluate_current_state(
     scorer: MultiResolutionSpectralDistance,
     min_rms: float,
     midi_note: int | None = None,
+    note_duration_sec: float | None = None,
 ) -> tuple[float, bool, np.ndarray, float]:
     """Render and score the host's current state; returns `(loss, is_valid, norm_audio, rms)`."""
     norm_audio, is_finite, rms = _render_candidate(
-        host, config.audio_contract, midi_note=midi_note
+        host,
+        config.audio_contract,
+        midi_note=midi_note,
+        note_duration_sec=note_duration_sec,
     )
     if not is_finite:
         return _INVALID_NON_FINITE_LOSS, False, norm_audio, 0.0
@@ -529,6 +627,7 @@ def refine_preset_audio(
     seed: int = 42,
     show_progress: bool = True,
     render_midi_note: int | None = None,
+    render_note_duration_sec: float | None = None,
     include_extra_controls: bool = True,
 ) -> RefinementResult:
     """Run closed-loop Serum-in-the-Loop spectral refinement against `target_audio`.
@@ -555,6 +654,17 @@ def refine_preset_audio(
     scorer = MultiResolutionSpectralDistance(
         target_audio=target_audio,
         sample_rate=config.audio_contract.sample_rate,
+    )
+    matched_note_dur = (
+        float(render_note_duration_sec)
+        if render_note_duration_sec is not None
+        else float(
+            np.clip(
+                scorer.active_duration_sec,
+                0.25,
+                config.audio_contract.note_duration_sec,
+            )
+        )
     )
     rng = np.random.default_rng(int(seed))
     blend_alpha = float(np.clip(blend, 0.0, 1.0))
@@ -599,6 +709,7 @@ def refine_preset_audio(
                 scorer=scorer,
                 min_rms=min_rms,
                 midi_note=render_midi_note,
+                note_duration_sec=matched_note_dur,
             )
             if not evaluated_any or _is_better_candidate(
                 pure_valid, pure_loss, best_valid, best_loss
@@ -620,6 +731,7 @@ def refine_preset_audio(
                     scorer=scorer,
                     min_rms=min_rms,
                     midi_note=render_midi_note,
+                    note_duration_sec=matched_note_dur,
                 )
                 if _is_better_candidate(blend_valid, blend_loss, best_valid, best_loss):
                     best_preset_path = preset_path
@@ -650,6 +762,7 @@ def refine_preset_audio(
             scorer=scorer,
             min_rms=min_rms,
             midi_note=render_midi_note,
+            note_duration_sec=matched_note_dur,
         )
         best_preset_path = None
         best_params = dict(start_params)
@@ -735,6 +848,7 @@ def refine_preset_audio(
                 scorer=scorer,
                 min_rms=min_rms,
                 midi_note=render_midi_note,
+                note_duration_sec=matched_note_dur,
             )
 
             if trial_valid and trial_rms >= min_rms and trial_loss < best_loss:
@@ -777,4 +891,5 @@ def refine_preset_audio(
         best_audio=best_audio,
         extra_params=best_extra_params,
         render_midi_note=render_midi_note,
+        render_note_duration_sec=matched_note_dur,
     )

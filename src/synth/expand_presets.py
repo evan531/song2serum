@@ -1726,9 +1726,12 @@ def expand_preset_library(
 
     acoustic_index_out: Path | None = None
     if save_acoustic_index is not None:
+        from src.model.acoustic_encoder import ACOUSTIC_EMBEDDER_VERSION
+
         unique_count = int(len(np.unique(np.round(all_embeddings, 4), axis=0)))
         index_metadata: dict[str, Any] = {
             "embedder": "acoustic",
+            "acoustic_version": ACOUSTIC_EMBEDDER_VERSION,
             "checkpoint": None,
             "presets_dir": _resolve_str(resolved_presets_dir),
             "preset_manifest": str(catalog_path),

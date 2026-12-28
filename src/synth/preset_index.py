@@ -140,7 +140,9 @@ class PresetIndex:
         if q.shape[0] != self.embeddings.shape[1]:
             raise ValueError(
                 f"Query embedding dim ({q.shape[0]}) does not match index dim "
-                f"({self.embeddings.shape[1]})."
+                f"({self.embeddings.shape[1]}). If AcousticAudioEmbedder was upgraded, "
+                "rebuild your index with `python -m src.synth.preset_index --preset-manifest "
+                "data/expanded_presets/catalog.json --embedder acoustic --workers 6 --output <index.npz>`."
             )
 
         q_norm = q / max(float(np.linalg.norm(q)), 1e-8)
@@ -851,6 +853,10 @@ def build_preset_index(
         metadata["extra_presets_dirs"] = [str(d) for d in extra_dirs]
     if embedder == "clap":
         metadata["clap_model_id"] = clap_model_id
+    elif embedder == "acoustic":
+        from src.model.acoustic_encoder import ACOUSTIC_EMBEDDER_VERSION
+
+        metadata["acoustic_version"] = ACOUSTIC_EMBEDDER_VERSION
 
     index = PresetIndex(
         preset_paths=indexed_paths,

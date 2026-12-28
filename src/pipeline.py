@@ -27,6 +27,7 @@ from src.audio.normalize import (
     PitchBackend,
     PitchShiftMode,
     peak_normalize,
+    pitch_shift_audio,
     to_mono_float32,
 )
 from src.config import (
@@ -477,15 +478,43 @@ class InverseSynthPipeline:
             else None
         )
 
+        # When `--no-pitch-shift` preserved the original pitch (e.g. G#1 or E1), align a
+        # temporary query copy to C2 strictly for searching the C2-indexed preset library
+        # while keeping untouched `one_shot.audio` for neural inference, refinement & preview.
+        query_audio = one_shot.audio
+        query_pitch_shift = 0.0
+        if self.preset_index is not None:
+            shift_st_stage2 = float(one_shot.metadata.get("pitch_shift_semitones") or 0.0)
+            det_midi_stage2 = one_shot.metadata.get("detected_midi")
+            det_conf_stage2 = float(one_shot.metadata.get("pitch_confidence") or 0.0)
+            if (
+                abs(shift_st_stage2) < 1e-3
+                and det_midi_stage2 is not None
+                and det_conf_stage2 >= 0.45
+            ):
+                raw_q_shift = float(self.config.audio_contract.target_midi_note) - float(
+                    det_midi_stage2
+                )
+                clamped_q_shift = float(np.clip(raw_q_shift, -12.0, 12.0))
+                if abs(clamped_q_shift) >= 0.5:
+                    shifted_q = pitch_shift_audio(
+                        one_shot.audio,
+                        one_shot.sample_rate,
+                        clamped_q_shift,
+                        mode="resample",
+                    )
+                    query_audio, _ = peak_normalize(shifted_q, target_peak=0.99)
+                    query_pitch_shift = clamped_q_shift
+
         if self.preset_index is not None and index_embedder == "clap":
             clap_embedder = self._get_clap_embedder()
             embedding = clap_embedder.encode(
-                [one_shot.audio], sample_rate=one_shot.sample_rate
+                [query_audio], sample_rate=one_shot.sample_rate
             )[0]
         elif self.preset_index is not None and index_embedder == "acoustic":
             acoustic_embedder = self._get_acoustic_embedder()
             embedding = acoustic_embedder.encode(
-                [one_shot.audio], sample_rate=one_shot.sample_rate
+                [query_audio], sample_rate=one_shot.sample_rate
             )[0]
 
         if self.model is not None:
@@ -496,8 +525,15 @@ class InverseSynthPipeline:
             )
             with torch.no_grad():
                 if self.preset_index is not None and index_embedder not in ("clap", "acoustic"):
+                    query_tensor = (
+                        torch.from_numpy(np.asarray(query_audio, dtype=np.float32))
+                        .unsqueeze(0)
+                        .to(self.device)
+                    )
                     out = self.model(audio_tensor)
-                    if isinstance(out, dict) and "embedding" in out:
+                    if abs(query_pitch_shift) >= 0.5 and hasattr(self.model, "encoder"):
+                        embedding = self.model.encoder(query_tensor)[0]
+                    elif isinstance(out, dict) and "embedding" in out:
                         embedding = out["embedding"][0]
                     elif hasattr(self.model, "encoder"):
                         embedding = self.model.encoder(audio_tensor)[0]
@@ -568,6 +604,10 @@ class InverseSynthPipeline:
             export_metadata["retrieved_presets"] = retrieved_presets
             export_metadata["retrieval_blend"] = self.retrieval_blend
             export_metadata["retrieval_embedder"] = index_embedder
+            if abs(query_pitch_shift) >= 0.5:
+                export_metadata["retrieval_query_pitch_shift_semitones"] = round(
+                    query_pitch_shift, 3
+                )
             if index_embedder == "clap":
                 export_metadata["clap_model_id"] = str(
                     self.preset_index.metadata.get("clap_model_id", DEFAULT_CLAP_MODEL_ID)
@@ -587,6 +627,7 @@ class InverseSynthPipeline:
             if abs(shift_st) < 1e-3 and det_midi is not None and det_conf >= 0.45:
                 render_midi_note = int(np.clip(round(float(det_midi)), 24, 60))
             export_metadata["render_midi_note"] = render_midi_note
+            render_note_dur: float = float(self.config.audio_contract.note_duration_sec)
 
             if self.refine_steps > 0:
                 from src.synth.refine import refine_preset_audio
@@ -605,6 +646,8 @@ class InverseSynthPipeline:
                     steps=self.refine_steps,
                     render_midi_note=render_midi_note,
                 )
+                if ref_res.render_note_duration_sec is not None:
+                    render_note_dur = float(ref_res.render_note_duration_sec)
                 final_params = ref_res.best_params
                 best_preset = (
                     Path(ref_res.best_preset_path)
@@ -621,6 +664,7 @@ class InverseSynthPipeline:
                     "steps_run": int(ref_res.steps_run),
                     "accepted_steps": int(ref_res.accepted_steps),
                     "render_midi_note": render_midi_note,
+                    "render_note_duration_sec": round(render_note_dur, 4),
                     "selected_preset": (
                         str(best_preset) if best_preset is not None else None
                     ),
@@ -644,6 +688,8 @@ class InverseSynthPipeline:
                     applied_base_preset = str(top_match.preset_path)
                     export_metadata["applied_base_preset"] = applied_base_preset
 
+            export_metadata["render_note_duration_sec"] = round(render_note_dur, 4)
+
             exported = host.export_preset(
                 output_path=out_path,
                 config=self.config,
@@ -654,21 +700,33 @@ class InverseSynthPipeline:
                 preset_path = out_path
 
             if render_preview:
-                preview_audio = host.render_note(
-                    contract=self.config.audio_contract,
-                    midi_note=render_midi_note,
-                    normalize=True,
-                )
+                try:
+                    preview_audio = host.render_note(
+                        contract=self.config.audio_contract,
+                        midi_note=render_midi_note,
+                        note_duration_sec=render_note_dur,
+                        normalize=True,
+                    )
+                except TypeError:
+                    preview_audio = host.render_note(
+                        contract=self.config.audio_contract,
+                        midi_note=render_midi_note,
+                        normalize=True,
+                    )
                 preview_wav_path = out_path.with_name(f"{out_path.stem}_preview.wav")
                 _write_wav(
                     preview_wav_path,
                     preview_audio,
                     self.config.audio_contract.sample_rate,
                 )
-                # Also render alternative Top-2 / Top-3 candidate previews for quick A/B auditioning
-                for alt_match in matches[1:]:
-                    if not alt_match.preset_path.exists():
-                        continue
+                # Render up to 2 distinct non-winning runner-up candidate previews for quick A/B auditioning
+                runner_ups = [
+                    m
+                    for m in matches
+                    if m.preset_path.exists()
+                    and (applied_base_preset is None or str(m.preset_path) != applied_base_preset)
+                ][:2]
+                for alt_idx, alt_match in enumerate(runner_ups, start=2):
                     if host.load_preset(alt_match.preset_path):
                         if predicted_params and self.retrieval_blend > 0.0:
                             alt_base = host.get_schema_params(self.config)
@@ -678,13 +736,21 @@ class InverseSynthPipeline:
                                 blend=self.retrieval_blend,
                             )
                             host.set_schema_params(self.config, alt_params)
-                        alt_audio = host.render_note(
-                            contract=self.config.audio_contract,
-                            midi_note=render_midi_note,
-                            normalize=True,
-                        )
+                        try:
+                            alt_audio = host.render_note(
+                                contract=self.config.audio_contract,
+                                midi_note=render_midi_note,
+                                note_duration_sec=render_note_dur,
+                                normalize=True,
+                            )
+                        except TypeError:
+                            alt_audio = host.render_note(
+                                contract=self.config.audio_contract,
+                                midi_note=render_midi_note,
+                                normalize=True,
+                            )
                         alt_wav = out_path.with_name(
-                            f"{out_path.stem}_preview_rank{alt_match.rank}.wav"
+                            f"{out_path.stem}_preview_rank{alt_idx}.wav"
                         )
                         _write_wav(
                             alt_wav,
@@ -834,8 +900,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top matching presets to retrieve from the preset index (default: 3).",
+        default=None,
+        help="Number of top matching presets to retrieve (default: 12 when --refine-steps > 0, else 3).",
     )
     parser.add_argument(
         "--refine-steps",
@@ -851,6 +917,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     shift_mode: PitchShiftMode = "none" if args.no_pitch_shift else args.pitch_shift_mode
+    resolved_top_k = (
+        int(args.top_k)
+        if args.top_k is not None
+        else (12 if args.refine_steps > 0 else 3)
+    )
     pipeline = InverseSynthPipeline(
         checkpoint_path=args.checkpoint,
         config_path=args.config,
@@ -862,7 +933,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_synth_export=not args.no_vst,
         preset_index_path=args.preset_index,
         retrieval_blend=args.blend,
-        retrieval_top_k=args.top_k,
+        retrieval_top_k=resolved_top_k,
         refine_steps=args.refine_steps,
     )
     result = pipeline.run(
@@ -880,11 +951,14 @@ def main(argv: list[str] | None = None) -> int:
     if result.preset_path is not None:
         print(f"  VST Preset  : {result.preset_path}")
     if result.retrieved_presets:
-        for item in result.retrieved_presets:
+        shown = result.retrieved_presets[:5]
+        for item in shown:
             print(
                 f"  Rank {item['rank']} Preset: {Path(item['preset_path']).name} "
                 f"(score={item['score']:.4f}, blend={result.retrieval_blend})"
             )
+        if len(result.retrieved_presets) > len(shown):
+            print(f"  ... (+{len(result.retrieved_presets) - len(shown)} more candidates auditioned)")
     if result.refinement_metadata:
         rm = result.refinement_metadata
         selected = rm.get("selected_preset")

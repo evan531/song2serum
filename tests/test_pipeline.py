@@ -1267,6 +1267,56 @@ def test_train_warmup_custom_channels_resume_and_history(tmp_path: Path) -> None
         assert res2["best_checkpoint"].exists()
 
 
+def test_sub_invariant_growl_modulation_and_tail_scoring() -> None:
+    """Verify AcousticAudioEmbedder v2 & MultiResolutionSpectralDistance separate growl timbres & stutters."""
+    from src.model.acoustic_encoder import AcousticAudioEmbedder
+    from src.synth.refine import MultiResolutionSpectralDistance
+
+    sr = 44100
+    t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+
+    # All three share an identical dominant 90%+ 52 Hz sub-bass, differing ONLY in >250 Hz growl!
+    sub_base = 0.85 * np.sin(2.0 * np.pi * 52.0 * t)
+    gate_short = np.where(t < 0.60, 1.0, np.exp(-(t - 0.60) * 35.0)).astype(np.float32)
+    gate_long = np.where(t < 1.45, 1.0, np.exp(-(t - 1.45) * 35.0)).astype(np.float32)
+
+    # 1. Target: 0.60s smooth single vowel growl centered near 900 Hz
+    smooth_growl = ((sub_base + 0.18 * np.sin(2.0 * np.pi * 900.0 * t)) * gate_short).astype(
+        np.float32
+    )
+    # 2. Close match: 0.60s smooth vowel growl near 930 Hz
+    similar_growl = ((sub_base + 0.18 * np.sin(2.0 * np.pi * 930.0 * t)) * gate_short).astype(
+        np.float32
+    )
+    # 3. Wrong rhythm: same 52 Hz sub + 12 Hz machine-gun stuttering growl
+    stutter_env = (0.5 + 0.5 * np.sign(np.sin(2.0 * np.pi * 12.0 * t))).astype(np.float32)
+    stutter_growl = (
+        (sub_base + 0.22 * stutter_env * np.sin(2.0 * np.pi * 900.0 * t)) * gate_short
+    ).astype(np.float32)
+    # 4. Wrong timbre + sustained tail: 1.45s bright 3.5 kHz screech
+    long_screech = ((sub_base + 0.20 * np.sin(2.0 * np.pi * 3500.0 * t)) * gate_long).astype(
+        np.float32
+    )
+
+    emb = AcousticAudioEmbedder(sample_rate=sr, duration_sec=2.0)
+    vecs = emb.encode([smooth_growl, similar_growl, stutter_growl, long_screech], sample_rate=sr)
+    sim_similar = float(np.dot(vecs[0], vecs[1]))
+    sim_stutter = float(np.dot(vecs[0], vecs[2]))
+    sim_screech = float(np.dot(vecs[0], vecs[3]))
+    assert sim_similar > sim_stutter + 0.08
+    assert sim_similar > sim_screech + 0.15
+
+    # Refiner distance must strongly prefer similar_growl over stutter_growl and long_screech
+    dist = MultiResolutionSpectralDistance(smooth_growl, sample_rate=sr)
+    assert dist.score_end_samples > dist.active_end_samples
+    d_sim = dist.score(similar_growl)
+    d_stut = dist.score(stutter_growl)
+    d_long = dist.score(long_screech)
+    assert d_sim < d_stut
+    assert d_sim < d_long
+
+
+
 
 
 

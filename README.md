@@ -228,7 +228,7 @@ For `--output outputs\predicted_bass.SerumPreset`, the pipeline writes:
 - `--start-sec FLOAT` / `--slice-duration FLOAT`: Manually slice a specific bass hit (max 2.0s).
 - `--preset-index PATH`: Enable similarity retrieval from a `.npz` index (`data\preset_index_acoustic.npz`).
 - `--blend FLOAT`: Blend between retrieved preset knobs (`0.0`) and neural prediction (`1.0`, default `0.5`).
-- `--top-k INT`: Number of top retrieved presets to audition/compete in refinement (default `3`).
+- `--top-k INT`: Number of top retrieved presets to audition/compete in refinement (default `12` when `--refine-steps > 0`, else `3`).
 - `--refine-steps INT`: Closed-loop Serum-in-the-Loop spectral refinement iterations (e.g., `60`–`100`; `0` disables).
 - `--no-preview`: Skip writing WAV preview files.
 - `--no-vst`: Predict parameters and write `.params.json` without loading `Serum2.vst3`.
