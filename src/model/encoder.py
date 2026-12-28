@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-import random
 from typing import Sequence
 
 import numpy as np
@@ -125,11 +123,13 @@ class AudioEncoder(nn.Module):
         stem_stride: int = 2,
         log_eps: float = 1e-6,
         spec_augment: bool = False,
-        freq_mask_param: int = 12,
-        time_mask_param: int = 16,
+        freq_mask_param: int = 16,
+        time_mask_param: int = 24,
         num_freq_masks: int = 2,
         num_time_masks: int = 2,
-        mel_noise_std: float = 0.02,
+        mel_noise_std: float = 0.05,
+        mel_tilt_std: float = 0.15,
+        conv_dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if not channels:
@@ -151,6 +151,8 @@ class AudioEncoder(nn.Module):
         self.num_freq_masks = int(num_freq_masks)
         self.num_time_masks = int(num_time_masks)
         self.mel_noise_std = float(mel_noise_std)
+        self.mel_tilt_std = float(mel_tilt_std)
+        self.conv_dropout = float(conv_dropout)
         self._frozen = False
 
         # Pure PyTorch buffers so `.to(device)` moves front-end automatically
@@ -181,6 +183,9 @@ class AudioEncoder(nn.Module):
             stages.append(ResidualBlock2d(out_ch, out_ch, stride=1))
             in_ch = out_ch
         self.stages = nn.Sequential(*stages)
+        self.stage_drop: nn.Module = (
+            nn.Dropout2d(p=self.conv_dropout) if self.conv_dropout > 0.0 else nn.Identity()
+        )
 
         self.proj = nn.Sequential(
             nn.Linear(in_ch * 2, self.latent_dim),
@@ -239,38 +244,65 @@ class AudioEncoder(nn.Module):
             return super().train(False)
         return super().train(mode)
 
-    def _apply_spec_augment(self, log_mel: torch.Tensor) -> torch.Tensor:
-        """Apply light SpecAugment (freq/time masking + Mel jitter) during training."""
-        x = log_mel.clone()
-        _b, _c, n_mels, n_frames = x.shape
+    def _apply_spec_augment(self, norm_mel: torch.Tensor) -> torch.Tensor:
+        """Apply vectorized per-sample SpecAugment + spectral tilt/gain jitter on standardized Mel.
+
+        Runs *after* `self.input_norm` so masking with `0.0` fills with the exact standardized
+        mean (avoiding fake loud spikes or BatchNorm train/eval running-stat drift) and uses
+        pure tensor ops with zero Python RNG calls so `torch.compile()` stays graph-break-free.
+        """
+        x = norm_mel
+        b, _c, n_mels, n_frames = x.shape
+
+        if self.mel_tilt_std > 0.0:
+            gain = (
+                torch.rand((b, 1, 1, 1), device=x.device, dtype=x.dtype) * 2.0 - 1.0
+            ) * self.mel_tilt_std
+            slope = (
+                torch.rand((b, 1, 1, 1), device=x.device, dtype=x.dtype) * 2.0 - 1.0
+            ) * self.mel_tilt_std
+            freq_ramp = torch.linspace(
+                -1.0, 1.0, n_mels, device=x.device, dtype=x.dtype
+            ).view(1, 1, n_mels, 1)
+            x = x + gain + slope * freq_ramp
 
         if self.mel_noise_std > 0.0:
             x = x + torch.randn_like(x) * self.mel_noise_std
 
         if self.freq_mask_param > 0 and self.num_freq_masks > 0 and n_mels > 1:
             max_f = min(self.freq_mask_param, n_mels - 1)
+            f_idx = torch.arange(n_mels, device=x.device).view(1, 1, n_mels, 1)
             for _ in range(self.num_freq_masks):
-                f = random.randint(0, max_f)
-                if f > 0:
-                    f0 = random.randint(0, n_mels - f)
-                    x[:, :, f0 : f0 + f, :] = 0.0
+                widths = torch.randint(0, max_f + 1, (b, 1, 1, 1), device=x.device)
+                starts = (
+                    torch.rand((b, 1, 1, 1), device=x.device)
+                    * (n_mels - widths).clamp_min(1)
+                ).long()
+                mask = (f_idx >= starts) & (f_idx < starts + widths)
+                x = x.masked_fill(mask, 0.0)
 
         if self.time_mask_param > 0 and self.num_time_masks > 0 and n_frames > 1:
             max_t = min(self.time_mask_param, n_frames - 1)
+            t_idx = torch.arange(n_frames, device=x.device).view(1, 1, 1, n_frames)
             for _ in range(self.num_time_masks):
-                t = random.randint(0, max_t)
-                if t > 0:
-                    t0 = random.randint(0, n_frames - t)
-                    x[:, :, :, t0 : t0 + t] = 0.0
+                widths = torch.randint(0, max_t + 1, (b, 1, 1, 1), device=x.device)
+                starts = (
+                    torch.rand((b, 1, 1, 1), device=x.device)
+                    * (n_frames - widths).clamp_min(1)
+                ).long()
+                mask = (t_idx >= starts) & (t_idx < starts + widths)
+                x = x.masked_fill(mask, 0.0)
 
         return x
 
     def forward_from_mel(self, log_mel: torch.Tensor) -> torch.Tensor:
         """Encode a precomputed `(B, 1, n_mels, T_frames)` Log-Mel tensor into `(B, latent_dim)`."""
-        x = self._apply_spec_augment(log_mel) if (self.training and self.spec_augment) else log_mel
-        x = self.input_norm(x)
+        x = self.input_norm(log_mel)
+        if self.training and self.spec_augment:
+            x = self._apply_spec_augment(x)
         x = self.stem(x)
         x = self.stages(x)
+        x = self.stage_drop(x)
 
         avg_pool = x.mean(dim=(-2, -1))
         max_pool = x.amax(dim=(-2, -1))

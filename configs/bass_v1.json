@@ -65,7 +65,8 @@
       "vst_index": 21,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.15
+      "mutation_sigma": 0.15,
+      "loss_weight": 0.35
     },
     {
       "name": "osc_a_wt_pos",
@@ -73,7 +74,8 @@
       "vst_index": 59,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.25
+      "mutation_sigma": 0.25,
+      "loss_weight": 0.25
     },
     {
       "name": "osc_a_unison",
@@ -89,7 +91,8 @@
       "vst_index": 46,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "active_when": ["osc_a_unison", 0.05]
     },
     {
       "name": "osc_a_unison_blend",
@@ -97,7 +100,8 @@
       "vst_index": 47,
       "type": "continuous",
       "range": [0.0, 1.0],
-      "mutation_sigma": 0.2
+      "mutation_sigma": 0.2,
+      "active_when": ["osc_a_unison", 0.05]
     },
     {
       "name": "osc_a_warp_val",
@@ -114,7 +118,8 @@
       "type": "categorical",
       "num_classes": 12,
       "range": [0.0, 1.0],
-      "mutation_prob": 0.25
+      "mutation_prob": 0.25,
+      "active_when": ["osc_a_warp_val", 0.05]
     },
     {
       "name": "osc_b_enable",
@@ -132,7 +137,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.2,
-      "gated_by": "osc_b_enable"
+      "gated_by": "osc_b_enable",
+      "loss_weight": 0.35
     },
     {
       "name": "osc_b_wt_pos",
@@ -141,7 +147,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.25,
-      "gated_by": "osc_b_enable"
+      "gated_by": "osc_b_enable",
+      "loss_weight": 0.25
     },
     {
       "name": "osc_b_unison_detune",
@@ -168,7 +175,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.2,
-      "gated_by": "sub_enable"
+      "gated_by": "sub_enable",
+      "loss_weight": 0.35
     },
     {
       "name": "sub_octave",
@@ -207,7 +215,8 @@
       "num_classes": 10,
       "range": [0.0, 1.0],
       "mutation_prob": 0.2,
-      "gated_by": "filter_enable"
+      "gated_by": "filter_enable",
+      "active_when": ["filter_mix", 0.08]
     },
     {
       "name": "filter_cutoff",
@@ -216,7 +225,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.2,
-      "gated_by": "filter_enable"
+      "gated_by": "filter_enable",
+      "active_when": ["filter_mix", 0.08]
     },
     {
       "name": "filter_resonance",
@@ -225,7 +235,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.15,
-      "gated_by": "filter_enable"
+      "gated_by": "filter_enable",
+      "active_when": ["filter_mix", 0.08]
     },
     {
       "name": "filter_drive",
@@ -234,7 +245,8 @@
       "type": "continuous",
       "range": [0.0, 1.0],
       "mutation_sigma": 0.2,
-      "gated_by": "filter_enable"
+      "gated_by": "filter_enable",
+      "active_when": ["filter_mix", 0.08]
     },
     {
       "name": "filter_mix",

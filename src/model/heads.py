@@ -185,10 +185,12 @@ class InverseSynthLoss(nn.Module):
     """Config-driven combined MSE (continuous) + Cross-Entropy (categorical) loss.
 
     Supports:
-    - Rebalanced loss weighting (`continuous_weight`, `categorical_weight`).
+    - Rebalanced loss weighting (`continuous_weight`, `categorical_weight`, per-param `loss_weight`).
     - Categorical `label_smoothing` to prevent overconfident logit blowup.
-    - Conditional loss masking via `ParamSpec.gated_by` so disabled modules
-      (e.g., `osc_b_*` when `osc_b_enable == 0`) do not inject random label noise.
+    - Conditional loss masking via `ParamSpec.gated_by` (categorical gate > 0) and
+      `ParamSpec.active_when` (continuous target > threshold) so disabled or inaudible
+      modules (e.g., `osc_b_*` when `osc_b_enable == 0`, `osc_a_warp_mode` when
+      `osc_a_warp_val <= 0.05`, `filter_*` when `filter_mix <= 0.08`) do not inject noise.
     """
 
     def __init__(
@@ -203,18 +205,36 @@ class InverseSynthLoss(nn.Module):
         self.continuous_weight = float(continuous_weight)
         self.categorical_weight = float(categorical_weight)
         self.label_smoothing = float(label_smoothing)
+        self._cont_index: dict[str, int] = {
+            spec.name: idx for idx, spec in enumerate(config.continuous_params)
+        }
+        cont_w = (
+            torch.tensor([float(spec.loss_weight) for spec in config.continuous_params], dtype=torch.float32)
+            if config.continuous_params
+            else torch.empty(0, dtype=torch.float32)
+        )
+        self.register_buffer("_cont_loss_weights", cont_w)
 
-    def _gate_mask(
+    def _param_active_mask(
         self,
         gated_by: str | None,
+        active_when: tuple[str, float] | None,
         targets: dict[str, Any],
         batch_size: int,
         device: torch.device,
     ) -> torch.Tensor:
+        mask = torch.ones(batch_size, device=device, dtype=torch.float32)
         if gated_by and gated_by in targets.get("categorical", {}):
             gate = targets["categorical"][gated_by].to(device=device)
-            return (gate > 0).to(dtype=torch.float32)
-        return torch.ones(batch_size, device=device, dtype=torch.float32)
+            mask = mask * (gate > 0).to(dtype=torch.float32)
+        if active_when is not None:
+            cond_name, cond_thresh = active_when
+            cond_idx = self._cont_index.get(cond_name)
+            target_cont = targets.get("continuous")
+            if cond_idx is not None and isinstance(target_cont, torch.Tensor) and target_cont.ndim == 2:
+                cond_vals = target_cont[:, cond_idx].to(device=device, dtype=torch.float32)
+                mask = mask * (cond_vals > float(cond_thresh)).to(dtype=torch.float32)
+        return mask
 
     def forward(
         self,
@@ -231,21 +251,28 @@ class InverseSynthLoss(nn.Module):
             sq_err = (pred_cont - target_cont).pow(2)  # (B, num_cont)
             masks = torch.stack(
                 [
-                    self._gate_mask(spec.gated_by, targets, batch_size, device)
+                    self._param_active_mask(
+                        spec.gated_by, spec.active_when, targets, batch_size, device
+                    )
                     for spec in cont_specs
                 ],
                 dim=1,
             ).to(dtype=sq_err.dtype)
-            denom = masks.sum().clamp_min(1.0)
-            cont_loss = (sq_err * masks).sum() / denom
+            weights = self._cont_loss_weights.to(device=device, dtype=sq_err.dtype).unsqueeze(0)
+            weighted_masks = masks * weights
+            denom = weighted_masks.sum().clamp_min(1.0)
+            cont_loss = (sq_err * weighted_masks).sum() / denom
+            unweighted_mse = (sq_err * masks).sum() / masks.sum().clamp_min(1.0)
         else:
             cont_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)
+            unweighted_mse = cont_loss
 
         cat_specs = self.config.categorical_params
         if cat_specs:
-            cat_losses: list[torch.Tensor] = []
-            correct_total = 0
-            count_total = 0
+            cat_weighted_sum = torch.zeros((), device=device, dtype=pred_cont.dtype)
+            cat_weight_total = torch.zeros((), device=device, dtype=pred_cont.dtype)
+            correct_total = torch.zeros((), device=device, dtype=torch.long)
+            count_total = torch.zeros((), device=device, dtype=torch.long)
             for spec in cat_specs:
                 logits = predictions["categorical"][spec.name]
                 target_cls = targets["categorical"][spec.name].to(
@@ -257,20 +284,29 @@ class InverseSynthLoss(nn.Module):
                     reduction="none",
                     label_smoothing=self.label_smoothing,
                 )
-                mask = self._gate_mask(spec.gated_by, targets, batch_size, device)
+                mask = self._param_active_mask(
+                    spec.gated_by, spec.active_when, targets, batch_size, device
+                )
                 active = mask.sum()
-                if float(active.item()) > 0.0:
-                    cat_losses.append((per_sample_ce * mask).sum() / active)
-                    with torch.no_grad():
-                        preds = logits.argmax(dim=-1)
-                        active_bool = mask > 0.5
-                        correct_total += int(((preds == target_cls) & active_bool).sum().item())
-                        count_total += int(active_bool.sum().item())
-            if cat_losses:
-                cat_loss = torch.stack(cat_losses).mean()
-            else:
-                cat_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)
-            cat_acc = correct_total / max(count_total, 1)
+                has_active = (active > 0).to(dtype=pred_cont.dtype)
+                w = float(spec.loss_weight)
+                cat_weighted_sum = cat_weighted_sum + has_active * w * (
+                    (per_sample_ce * mask).sum() / active.clamp_min(1.0)
+                )
+                cat_weight_total = cat_weight_total + has_active * w
+                with torch.no_grad():
+                    preds = logits.argmax(dim=-1)
+                    active_bool = mask > 0.5
+                    correct_total = correct_total + ((preds == target_cls) & active_bool).sum()
+                    count_total = count_total + active_bool.sum()
+            cat_loss = torch.where(
+                cat_weight_total > 0,
+                cat_weighted_sum / cat_weight_total.clamp_min(1e-8),
+                torch.zeros((), device=device, dtype=pred_cont.dtype),
+            )
+            cat_acc = float(
+                (correct_total.float() / count_total.clamp_min(1).float()).detach().item()
+            )
         else:
             cat_loss = torch.zeros((), device=device, dtype=pred_cont.dtype)
             cat_acc = 1.0
@@ -280,7 +316,7 @@ class InverseSynthLoss(nn.Module):
         )
         metrics = {
             "loss": float(total_loss.detach().item()),
-            "continuous_mse": float(cont_loss.detach().item()),
+            "continuous_mse": float(unweighted_mse.detach().item()),
             "categorical_ce": float(cat_loss.detach().item()),
             "categorical_acc": float(cat_acc),
         }

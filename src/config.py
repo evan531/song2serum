@@ -99,6 +99,8 @@ class ParamSpec:
     mutation_sigma: float = 0.2
     mutation_prob: float = 0.25
     gated_by: str | None = None
+    active_when: tuple[str, float] | None = None
+    loss_weight: float = 1.0
 
     def __post_init__(self) -> None:
         if self.type not in ("continuous", "categorical"):
@@ -111,6 +113,10 @@ class ParamSpec:
         if not (0.0 <= lo <= hi <= 1.0):
             raise ValueError(
                 f"Param '{self.name}' range {self.value_range} must be within [0.0, 1.0]."
+            )
+        if self.loss_weight <= 0.0:
+            raise ValueError(
+                f"Param '{self.name}' loss_weight must be positive, got {self.loss_weight}."
             )
 
     def normalized_to_class(self, value: float) -> int:
@@ -197,6 +203,12 @@ class SynthConfig:
                         else {"mutation_sigma": p.mutation_sigma}
                     ),
                     **({"gated_by": p.gated_by} if p.gated_by else {}),
+                    **(
+                        {"active_when": [p.active_when[0], p.active_when[1]]}
+                        if p.active_when is not None
+                        else {}
+                    ),
+                    **({"loss_weight": p.loss_weight} if p.loss_weight != 1.0 else {}),
                 }
                 for p in self.parameters
             ],
@@ -224,6 +236,12 @@ class SynthConfig:
                 raise ValueError(f"Duplicate parameter name in config: {name}")
             seen_names.add(name)
             r = entry.get("range", [0.0, 1.0])
+            raw_aw = entry.get("active_when")
+            active_when = (
+                (str(raw_aw[0]), float(raw_aw[1]))
+                if isinstance(raw_aw, (list, tuple)) and len(raw_aw) == 2
+                else None
+            )
             params.append(
                 ParamSpec(
                     name=name,
@@ -235,6 +253,8 @@ class SynthConfig:
                     mutation_sigma=float(entry.get("mutation_sigma", 0.2)),
                     mutation_prob=float(entry.get("mutation_prob", 0.25)),
                     gated_by=entry.get("gated_by"),
+                    active_when=active_when,
+                    loss_weight=float(entry.get("loss_weight", 1.0)),
                 )
             )
         if not params:

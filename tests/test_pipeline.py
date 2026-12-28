@@ -417,14 +417,68 @@ def test_conditional_loss_masking_and_spec_augment() -> None:
     )
     assert m_on["continuous_mse"] > 0.0
 
-    # SpecAugment: deterministic in eval(), active in train()
-    enc = AudioEncoder(latent_dim=32, spec_augment=True)
-    mel = torch.ones((2, 1, 128, 80), dtype=torch.float32)
+    # SpecAugment: deterministic in eval(), active in train(), runs AFTER input_norm
+    enc = AudioEncoder(latent_dim=32, spec_augment=True, conv_dropout=0.15)
+    mel = torch.full((4, 1, 128, 80), -8.0, dtype=torch.float32)
+    enc.train()
+    _ = enc.forward_from_mel(mel)
+    # Because input_norm runs BEFORE SpecAugment, running_mean tracks true -8.0 (not masked 0.0 spikes)
+    assert float(enc.input_norm.running_mean.item()) < -0.5
+
     enc.eval()
     with torch.no_grad():
         e1 = enc.forward_from_mel(mel)
         e2 = enc.forward_from_mel(mel)
     assert torch.allclose(e1, e2)
+
+    # active_when continuous threshold masking: osc_a_unison_detune ignored when osc_a_unison <= 0.05
+    unison_idx = cont_names.index("osc_a_unison")
+    detune_idx = cont_names.index("osc_a_unison_detune")
+    warp_val_idx = cont_names.index("osc_a_warp_val")
+
+    targ_u0 = targ_cont_a.clone()
+    targ_u0[:, unison_idx] = 0.0
+    targ_u0_err = targ_u0.clone()
+    targ_u0_err[:, detune_idx] = 0.0  # pred is 0.5, but unison is 0.0 -> masked out!
+    _, m_u0 = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_u0, "categorical": targ_cat},
+    )
+    _, m_u0_err = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_u0_err, "categorical": targ_cat},
+    )
+    assert m_u0_err["continuous_mse"] == pytest.approx(m_u0["continuous_mse"], abs=1e-7)
+
+    # osc_a_warp_mode CE masked when osc_a_warp_val <= 0.05
+    targ_w0 = targ_cont_a.clone()
+    targ_w0[:, warp_val_idx] = 0.0
+    pred_cat_wrong_warp = dict(pred_cat)
+    wrong_logits = torch.zeros((2, 12))
+    wrong_logits[:, 5] = 10.0  # confident wrong class (target is 0)
+    pred_cat_wrong_warp["osc_a_warp_mode"] = wrong_logits
+    _, m_w0_base = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_w0, "categorical": targ_cat},
+    )
+    _, m_w0_wrong = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat_wrong_warp},
+        {"continuous": targ_w0, "categorical": targ_cat},
+    )
+    assert m_w0_wrong["categorical_ce"] == pytest.approx(m_w0_base["categorical_ce"], abs=1e-6)
+
+    # When osc_a_warp_val > 0.05, wrong warp_mode logits MUST increase CE
+    targ_w1 = targ_cont_a.clone()
+    targ_w1[:, warp_val_idx] = 0.8
+    _, m_w1_base = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat},
+        {"continuous": targ_w1, "categorical": targ_cat},
+    )
+    _, m_w1_wrong = criterion(
+        {"continuous": pred_cont, "categorical": pred_cat_wrong_warp},
+        {"continuous": targ_w1, "categorical": targ_cat},
+    )
+    assert m_w1_wrong["categorical_ce"] > m_w1_base["categorical_ce"] + 0.1
 
 
 def test_native_serumpreset_codec_roundtrip() -> None:

@@ -76,6 +76,12 @@ def _synth_config_from_dict(raw: dict[str, Any]) -> SynthConfig:
     params: list[ParamSpec] = []
     for entry in raw.get("parameters", []):
         r = entry.get("range", [0.0, 1.0])
+        raw_aw = entry.get("active_when")
+        active_when = (
+            (str(raw_aw[0]), float(raw_aw[1]))
+            if isinstance(raw_aw, (list, tuple)) and len(raw_aw) == 2
+            else None
+        )
         params.append(
             ParamSpec(
                 name=str(entry["name"]),
@@ -87,6 +93,8 @@ def _synth_config_from_dict(raw: dict[str, Any]) -> SynthConfig:
                 mutation_sigma=float(entry.get("mutation_sigma", 0.2)),
                 mutation_prob=float(entry.get("mutation_prob", 0.25)),
                 gated_by=entry.get("gated_by"),
+                active_when=active_when,
+                loss_weight=float(entry.get("loss_weight", 1.0)),
             )
         )
 
@@ -153,6 +161,7 @@ def load_inverse_synth_checkpoint(
     hidden_dim = int(model_kwargs.get("hidden_dim", latent_dim))
     condition_dim = int(model_kwargs.get("condition_dim", 0))
     dropout = float(model_kwargs.get("dropout", 0.1))
+    conv_dropout = float(model_kwargs.get("conv_dropout", 0.0))
     # Default to 1 when loading older V1 checkpoints that omitted `stem_stride`
     stem_stride = int(model_kwargs.get("stem_stride", 1))
     raw_channels = model_kwargs.get("channels")
@@ -168,6 +177,7 @@ def load_inverse_synth_checkpoint(
         latent_dim=latent_dim,
         channels=channels,
         stem_stride=stem_stride,
+        conv_dropout=conv_dropout,
     )
     head = SerumParamHead(
         config=cfg,
