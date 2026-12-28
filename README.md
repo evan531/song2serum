@@ -137,8 +137,7 @@ python -m src.model.train \
   --dropout 0.35 \
   --conv-dropout 0.15 \
   --channels 32,64,128,256 \
-  --cache-mels \
-  --compile
+  --cache-mels
 ```
 
 4. Download `best.pt` from Google Drive into your local `checkpoints/` folder (full metrics are also saved to `training_history.json`).

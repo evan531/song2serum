@@ -366,14 +366,15 @@ class CachedMelDataset(Dataset[dict[str, Any]]):
         return self.mels.device
 
     def to(self, device: torch.device | str) -> "CachedMelDataset":
-        """Move cached spectrograms and targets to `device` (e.g. GPU VRAM for zero-copy epochs)."""
+        """Move cached spectrograms and targets to `device` (e.g. GPU VRAM for zero-copy epochs).
+
+        Uses synchronous `.to(target)` (never `non_blocking=True` on unpinned CPU tensors)
+        since this runs once before training starts.
+        """
         target = torch.device(device)
-        self.mels = self.mels.to(target, non_blocking=(target.type == "cuda"))
-        self.continuous = self.continuous.to(target, non_blocking=(target.type == "cuda"))
-        self.categorical = {
-            k: v.to(target, non_blocking=(target.type == "cuda"))
-            for k, v in self.categorical.items()
-        }
+        self.mels = self.mels.to(target)
+        self.continuous = self.continuous.to(target)
+        self.categorical = {k: v.to(target) for k, v in self.categorical.items()}
         return self
 
     def __len__(self) -> int:
