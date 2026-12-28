@@ -27,7 +27,6 @@ from src.audio.normalize import (
     PitchBackend,
     PitchShiftMode,
     peak_normalize,
-    pitch_shift_audio,
     to_mono_float32,
 )
 from src.config import (
@@ -235,6 +234,7 @@ class InverseSynthPipeline:
         preset_index_path: Path | str | None = None,
         retrieval_blend: float = 0.5,
         retrieval_top_k: int = 3,
+        retrieval_real_fraction: float = 0.5,
         clap_embedder: ClapAudioEmbedder | None = None,
         refine_steps: int = 0,
     ) -> None:
@@ -249,6 +249,7 @@ class InverseSynthPipeline:
         )
         self.retrieval_blend = float(np.clip(retrieval_blend, 0.0, 1.0))
         self.retrieval_top_k = max(1, int(retrieval_top_k))
+        self.retrieval_real_fraction = float(np.clip(retrieval_real_fraction, 0.0, 1.0))
         self.preset_index: PresetIndex | None = (
             PresetIndex.load(self.preset_index_path)
             if self.preset_index_path is not None
@@ -478,43 +479,18 @@ class InverseSynthPipeline:
             else None
         )
 
-        # When `--no-pitch-shift` preserved the original pitch (e.g. G#1 or E1), align a
-        # temporary query copy to C2 strictly for searching the C2-indexed preset library
-        # while keeping untouched `one_shot.audio` for neural inference, refinement & preview.
-        query_audio = one_shot.audio
-        query_pitch_shift = 0.0
-        if self.preset_index is not None:
-            shift_st_stage2 = float(one_shot.metadata.get("pitch_shift_semitones") or 0.0)
-            det_midi_stage2 = one_shot.metadata.get("detected_midi")
-            det_conf_stage2 = float(one_shot.metadata.get("pitch_confidence") or 0.0)
-            if (
-                abs(shift_st_stage2) < 1e-3
-                and det_midi_stage2 is not None
-                and det_conf_stage2 >= 0.45
-            ):
-                raw_q_shift = float(self.config.audio_contract.target_midi_note) - float(
-                    det_midi_stage2
-                )
-                clamped_q_shift = float(np.clip(raw_q_shift, -12.0, 12.0))
-                if abs(clamped_q_shift) >= 0.5:
-                    shifted_q = pitch_shift_audio(
-                        one_shot.audio,
-                        one_shot.sample_rate,
-                        clamped_q_shift,
-                        mode="resample",
-                    )
-                    query_audio, _ = peak_normalize(shifted_q, target_peak=0.99)
-                    query_pitch_shift = clamped_q_shift
-
+        # Query retrieval directly on untouched `one_shot.audio` (never polyphase-resample
+        # the query: resampling shifts fixed formant/comb peaks and speeds up LFOs). Multi-pitch
+        # indexing (`--midi-notes 28,32,36`) handles register alignment cleanly without distortion.
         if self.preset_index is not None and index_embedder == "clap":
             clap_embedder = self._get_clap_embedder()
             embedding = clap_embedder.encode(
-                [query_audio], sample_rate=one_shot.sample_rate
+                [one_shot.audio], sample_rate=one_shot.sample_rate
             )[0]
         elif self.preset_index is not None and index_embedder == "acoustic":
             acoustic_embedder = self._get_acoustic_embedder()
             embedding = acoustic_embedder.encode(
-                [query_audio], sample_rate=one_shot.sample_rate
+                [one_shot.audio], sample_rate=one_shot.sample_rate
             )[0]
 
         if self.model is not None:
@@ -525,15 +501,8 @@ class InverseSynthPipeline:
             )
             with torch.no_grad():
                 if self.preset_index is not None and index_embedder not in ("clap", "acoustic"):
-                    query_tensor = (
-                        torch.from_numpy(np.asarray(query_audio, dtype=np.float32))
-                        .unsqueeze(0)
-                        .to(self.device)
-                    )
                     out = self.model(audio_tensor)
-                    if abs(query_pitch_shift) >= 0.5 and hasattr(self.model, "encoder"):
-                        embedding = self.model.encoder(query_tensor)[0]
-                    elif isinstance(out, dict) and "embedding" in out:
+                    if isinstance(out, dict) and "embedding" in out:
                         embedding = out["embedding"][0]
                     elif hasattr(self.model, "encoder"):
                         embedding = self.model.encoder(audio_tensor)[0]
@@ -556,15 +525,21 @@ class InverseSynthPipeline:
         matches: list[PresetMatch] = []
         retrieved_presets: list[dict[str, Any]] = []
         if self.preset_index is not None and embedding is not None:
-            matches = self.preset_index.query(embedding, top_k=self.retrieval_top_k)
-            retrieved_presets = [
-                {
+            matches = self.preset_index.query(
+                embedding,
+                top_k=self.retrieval_top_k,
+                real_min_fraction=self.retrieval_real_fraction,
+            )
+            for m in matches:
+                entry: dict[str, Any] = {
                     "rank": m.rank,
                     "preset_path": str(m.preset_path),
                     "score": round(float(m.score), 4),
+                    "is_hybrid": bool(m.is_hybrid),
                 }
-                for m in matches
-            ]
+                if m.midi_note is not None:
+                    entry["matched_midi_note"] = int(m.midi_note)
+                retrieved_presets.append(entry)
 
         # Optional: save raw Stage 1 stem + normalized Stage 2 one-shot WAV for A/B diagnostics
         extracted_stem_wav_path: Path | None = None
@@ -603,11 +578,8 @@ class InverseSynthPipeline:
         if self.preset_index is not None:
             export_metadata["retrieved_presets"] = retrieved_presets
             export_metadata["retrieval_blend"] = self.retrieval_blend
+            export_metadata["retrieval_real_fraction"] = self.retrieval_real_fraction
             export_metadata["retrieval_embedder"] = index_embedder
-            if abs(query_pitch_shift) >= 0.5:
-                export_metadata["retrieval_query_pitch_shift_semitones"] = round(
-                    query_pitch_shift, 3
-                )
             if index_embedder == "clap":
                 export_metadata["clap_model_id"] = str(
                     self.preset_index.metadata.get("clap_model_id", DEFAULT_CLAP_MODEL_ID)
@@ -628,6 +600,7 @@ class InverseSynthPipeline:
                 render_midi_note = int(np.clip(round(float(det_midi)), 24, 60))
             export_metadata["render_midi_note"] = render_midi_note
             render_note_dur: float = float(self.config.audio_contract.note_duration_sec)
+            ref_runner_ups: list[tuple[Path, float, np.ndarray]] = []
 
             if self.refine_steps > 0:
                 from src.synth.refine import refine_preset_audio
@@ -649,6 +622,7 @@ class InverseSynthPipeline:
                 if ref_res.render_note_duration_sec is not None:
                     render_note_dur = float(ref_res.render_note_duration_sec)
                 final_params = ref_res.best_params
+                ref_runner_ups = list(ref_res.runner_up_audios)
                 best_preset = (
                     Path(ref_res.best_preset_path)
                     if ref_res.best_preset_path is not None
@@ -668,6 +642,7 @@ class InverseSynthPipeline:
                     "selected_preset": (
                         str(best_preset) if best_preset is not None else None
                     ),
+                    "tournament_rankings": ref_res.phase1_rankings,
                     "extra_params": {
                         k: round(float(v), 6) for k, v in ref_res.extra_params.items()
                     },
@@ -689,6 +664,42 @@ class InverseSynthPipeline:
                     export_metadata["applied_base_preset"] = applied_base_preset
 
             export_metadata["render_note_duration_sec"] = round(render_note_dur, 4)
+
+            # Plan runner-up previews ahead of export so `.params.json` records exact file mapping
+            retrieval_runner_ups = [
+                m
+                for m in matches
+                if m.preset_path.exists()
+                and (applied_base_preset is None or str(m.preset_path) != applied_base_preset)
+            ][:2]
+            if render_preview:
+                if ref_runner_ups:
+                    export_metadata["preview_runner_ups"] = [
+                        {
+                            "preview_rank": idx,
+                            "file": out_path.with_name(
+                                f"{out_path.stem}_preview_rank{idx}.wav"
+                            ).name,
+                            "preset_path": str(r_path),
+                            "loss": round(float(r_loss), 6),
+                        }
+                        for idx, (r_path, r_loss, _r_audio) in enumerate(
+                            ref_runner_ups[:2], start=2
+                        )
+                    ]
+                elif retrieval_runner_ups:
+                    export_metadata["preview_runner_ups"] = [
+                        {
+                            "preview_rank": idx,
+                            "file": out_path.with_name(
+                                f"{out_path.stem}_preview_rank{idx}.wav"
+                            ).name,
+                            "preset_path": str(alt_match.preset_path),
+                            "retrieval_rank": int(alt_match.rank),
+                            "score": round(float(alt_match.score), 4),
+                        }
+                        for idx, alt_match in enumerate(retrieval_runner_ups, start=2)
+                    ]
 
             exported = host.export_preset(
                 output_path=out_path,
@@ -719,44 +730,52 @@ class InverseSynthPipeline:
                     preview_audio,
                     self.config.audio_contract.sample_rate,
                 )
-                # Render up to 2 distinct non-winning runner-up candidate previews for quick A/B auditioning
-                runner_ups = [
-                    m
-                    for m in matches
-                    if m.preset_path.exists()
-                    and (applied_base_preset is None or str(m.preset_path) != applied_base_preset)
-                ][:2]
-                for alt_idx, alt_match in enumerate(runner_ups, start=2):
-                    if host.load_preset(alt_match.preset_path):
-                        if predicted_params and self.retrieval_blend > 0.0:
-                            alt_base = host.get_schema_params(self.config)
-                            alt_params = self._blend_params(
-                                base_params=alt_base,
-                                predicted_params=predicted_params,
-                                blend=self.retrieval_blend,
-                            )
-                            host.set_schema_params(self.config, alt_params)
-                        try:
-                            alt_audio = host.render_note(
-                                contract=self.config.audio_contract,
-                                midi_note=render_midi_note,
-                                note_duration_sec=render_note_dur,
-                                normalize=True,
-                            )
-                        except TypeError:
-                            alt_audio = host.render_note(
-                                contract=self.config.audio_contract,
-                                midi_note=render_midi_note,
-                                normalize=True,
-                            )
+                # Write up to 2 distinct non-winning runner-up previews:
+                # Prefer actual Phase 1b/Phase 1 tournament runner-ups when refinement ran.
+                if ref_runner_ups:
+                    for alt_idx, (_r_path, _r_loss, r_audio) in enumerate(
+                        ref_runner_ups[:2], start=2
+                    ):
                         alt_wav = out_path.with_name(
                             f"{out_path.stem}_preview_rank{alt_idx}.wav"
                         )
                         _write_wav(
                             alt_wav,
-                            alt_audio,
+                            r_audio,
                             self.config.audio_contract.sample_rate,
                         )
+                else:
+                    for alt_idx, alt_match in enumerate(retrieval_runner_ups, start=2):
+                        if host.load_preset(alt_match.preset_path):
+                            if predicted_params and self.retrieval_blend > 0.0:
+                                alt_base = host.get_schema_params(self.config)
+                                alt_params = self._blend_params(
+                                    base_params=alt_base,
+                                    predicted_params=predicted_params,
+                                    blend=self.retrieval_blend,
+                                )
+                                host.set_schema_params(self.config, alt_params)
+                            try:
+                                alt_audio = host.render_note(
+                                    contract=self.config.audio_contract,
+                                    midi_note=render_midi_note,
+                                    note_duration_sec=render_note_dur,
+                                    normalize=True,
+                                )
+                            except TypeError:
+                                alt_audio = host.render_note(
+                                    contract=self.config.audio_contract,
+                                    midi_note=render_midi_note,
+                                    normalize=True,
+                                )
+                            alt_wav = out_path.with_name(
+                                f"{out_path.stem}_preview_rank{alt_idx}.wav"
+                            )
+                            _write_wav(
+                                alt_wav,
+                                alt_audio,
+                                self.config.audio_contract.sample_rate,
+                            )
         else:
             payload = {
                 "instrument": self.config.instrument,
@@ -904,6 +923,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of top matching presets to retrieve (default: 12 when --refine-steps > 0, else 3).",
     )
     parser.add_argument(
+        "--real-preset-fraction",
+        type=float,
+        default=0.5,
+        help="Minimum fraction of top-K slots reserved for real human-designed presets vs HYB_* hybrids (0.0-1.0; 1.0 = real only; default: 0.5).",
+    )
+    parser.add_argument(
         "--refine-steps",
         type=int,
         default=0,
@@ -913,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.checkpoint is None and args.preset_index is None:
         parser.error(
-            "--checkpoint is required unless using a CLAP --preset-index with --blend 0.0."
+            "--checkpoint is required unless using an acoustic/CLAP --preset-index with --blend 0.0."
         )
 
     shift_mode: PitchShiftMode = "none" if args.no_pitch_shift else args.pitch_shift_mode
@@ -934,6 +959,7 @@ def main(argv: list[str] | None = None) -> int:
         preset_index_path=args.preset_index,
         retrieval_blend=args.blend,
         retrieval_top_k=resolved_top_k,
+        retrieval_real_fraction=args.real_preset_fraction,
         refine_steps=args.refine_steps,
     )
     result = pipeline.run(
@@ -968,6 +994,14 @@ def main(argv: list[str] | None = None) -> int:
             f"({rm['improvement_pct']:.1f}% improved, "
             f"{rm['accepted_steps']}/{rm['steps_run']} accepted{selected_str})"
         )
+        rankings = rm.get("tournament_rankings") or []
+        if rankings:
+            for r_idx, rk in enumerate(rankings[:3], start=1):
+                ret_tag = f"ret#{rk['retrieval_rank']}" if rk.get("retrieval_rank") else "?"
+                print(
+                    f"  Finalist #{r_idx} : {Path(rk['preset_path']).name} "
+                    f"({ret_tag}, {rk['variant']}, p1={rk['phase1_loss']:.4f} -> final={rk['final_loss']:.4f})"
+                )
     if result.extracted_stem_wav_path is not None:
         print(f"  Stage 1 Stem: {result.extracted_stem_wav_path}")
     if result.normalized_input_wav_path is not None:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import math
 import multiprocessing
 import time
 from dataclasses import dataclass
@@ -39,6 +40,43 @@ from src.synth.host import (
 EmbedderType = Literal["synth", "clap", "acoustic"]
 
 
+def is_hybrid_preset(path: Path | str) -> bool:
+    """Return True if `path` is a generated CBOR hybrid preset (`HYB_*.SerumPreset`)."""
+    return Path(path).name.upper().startswith("HYB_")
+
+
+def _parse_midi_notes(raw: str | Sequence[int] | None, default_note: int) -> list[int]:
+    """Parse a comma-separated string or int sequence of MIDI notes into a unique ordered list."""
+    if raw is None:
+        return [int(default_note)]
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        notes = [int(p) for p in parts]
+    else:
+        notes = [int(n) for n in raw]
+    seen: set[int] = set()
+    unique: list[int] = []
+    for n in notes:
+        if not (0 <= n <= 127):
+            raise ValueError(f"MIDI note out of range [0, 127]: {n}")
+        if n not in seen:
+            seen.add(n)
+            unique.append(n)
+    return unique or [int(default_note)]
+
+
+def _render_note_at_midi(
+    host: SerumHost,
+    contract: AudioContract,
+    midi_note: int,
+) -> np.ndarray:
+    """Render one note at `midi_note`, falling back cleanly for mock hosts without `midi_note`."""
+    try:
+        return host.render_note(contract=contract, midi_note=midi_note, normalize=False)
+    except TypeError:
+        return host.render_note(contract=contract, normalize=False)
+
+
 @dataclass(frozen=True)
 class PresetMatch:
     """Single nearest-neighbor preset match returned by `PresetIndex.query()`."""
@@ -46,6 +84,8 @@ class PresetMatch:
     preset_path: Path
     score: float
     rank: int
+    midi_note: int | None = None
+    is_hybrid: bool = False
 
 
 def _l2_normalize_rows(matrix: np.ndarray) -> np.ndarray:
@@ -66,6 +106,7 @@ class PresetIndex:
         preset_paths: list[str] | list[Path],
         embeddings: np.ndarray,
         metadata: dict[str, Any] | None = None,
+        midi_notes: Sequence[int] | np.ndarray | None = None,
     ) -> None:
         self.preset_paths: list[str] = [str(p) for p in preset_paths]
         self.embeddings: np.ndarray = _l2_normalize_rows(embeddings)
@@ -74,6 +115,15 @@ class PresetIndex:
                 f"Mismatch between preset_paths ({len(self.preset_paths)}) "
                 f"and embeddings rows ({self.embeddings.shape[0]})."
             )
+        self.midi_notes: np.ndarray | None = None
+        if midi_notes is not None:
+            notes_arr = np.asarray(midi_notes, dtype=np.int32).reshape(-1)
+            if notes_arr.shape[0] != len(self.preset_paths):
+                raise ValueError(
+                    f"Mismatch between midi_notes ({notes_arr.shape[0]}) "
+                    f"and preset_paths ({len(self.preset_paths)})."
+                )
+            self.midi_notes = notes_arr
         self.metadata: dict[str, Any] = dict(metadata or {})
 
     def __len__(self) -> int:
@@ -85,13 +135,15 @@ class PresetIndex:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         preset_paths_json = np.array(json.dumps(self.preset_paths), dtype=np.str_)
         metadata_json = np.array(json.dumps(self.metadata), dtype=np.str_)
+        arrays: dict[str, np.ndarray] = {
+            "embeddings": self.embeddings.astype(np.float32, copy=False),
+            "preset_paths_json": preset_paths_json,
+            "metadata_json": metadata_json,
+        }
+        if self.midi_notes is not None:
+            arrays["midi_notes"] = self.midi_notes.astype(np.int32, copy=False)
         with out_path.open("wb") as fh:
-            np.savez_compressed(
-                fh,
-                embeddings=self.embeddings.astype(np.float32, copy=False),
-                preset_paths_json=preset_paths_json,
-                metadata_json=metadata_json,
-            )
+            np.savez_compressed(fh, **arrays)
         return out_path
 
     @classmethod
@@ -116,18 +168,34 @@ class PresetIndex:
                     raw_meta = raw_meta.decode("utf-8")
                 metadata = json.loads(str(raw_meta))
 
+            midi_notes: np.ndarray | None = None
+            if "midi_notes" in data:
+                midi_notes = np.asarray(data["midi_notes"], dtype=np.int32)
+
         return cls(
             preset_paths=preset_paths,
             embeddings=embeddings,
             metadata=metadata,
+            midi_notes=midi_notes,
         )
 
     def query(
         self,
         embedding: np.ndarray | torch.Tensor,
         top_k: int = 3,
+        real_min_fraction: float = 0.0,
     ) -> list[PresetMatch]:
-        """Return the top-K presets sorted descending by cosine similarity."""
+        """Return the top-K unique presets sorted descending by cosine similarity.
+
+        For multi-pitch indexes (multiple rows per preset rendered at different
+        MIDI notes), keeps each preset's highest-scoring register match so a
+        single preset is never returned twice.
+
+        When `real_min_fraction > 0` and the index mixes real human-designed
+        presets with generated `HYB_*` hybrids, reserves at least
+        `ceil(top_k * real_min_fraction)` slots for top-scoring real presets
+        (or returns only real presets when `real_min_fraction >= 1.0`).
+        """
         if len(self.preset_paths) == 0 or top_k <= 0:
             return []
 
@@ -148,16 +216,52 @@ class PresetIndex:
         q_norm = q / max(float(np.linalg.norm(q)), 1e-8)
         scores = self.embeddings @ q_norm
 
-        k = min(int(top_k), len(self.preset_paths))
-        top_indices = np.argsort(-scores)[:k]
+        # Deduplicate multi-pitch rows by preset_path, keeping best-scoring MIDI note per preset
+        order = np.argsort(-scores)
+        deduped: list[tuple[str, float, int | None, bool]] = []
+        seen_paths: set[str] = set()
+        for raw_idx in order:
+            i = int(raw_idx)
+            p_str = self.preset_paths[i]
+            if p_str in seen_paths:
+                continue
+            seen_paths.add(p_str)
+            mn = int(self.midi_notes[i]) if self.midi_notes is not None else None
+            deduped.append((p_str, float(scores[i]), mn, is_hybrid_preset(p_str)))
+
+        k = min(int(top_k), len(deduped))
+        frac = float(np.clip(real_min_fraction, 0.0, 1.0))
+
+        if frac > 0.0:
+            real_items = [item for item in deduped if not item[3]]
+            if real_items:
+                if frac >= 1.0:
+                    selected = real_items[:k]
+                else:
+                    min_real = min(len(real_items), int(math.ceil(k * frac)))
+                    selected = list(real_items[:min_real])
+                    chosen = {item[0] for item in selected}
+                    for item in deduped:
+                        if len(selected) >= k:
+                            break
+                        if item[0] not in chosen:
+                            selected.append(item)
+                            chosen.add(item[0])
+                    selected.sort(key=lambda item: -item[1])
+            else:
+                selected = deduped[:k]
+        else:
+            selected = deduped[:k]
 
         return [
             PresetMatch(
-                preset_path=Path(self.preset_paths[int(idx)]),
-                score=float(scores[int(idx)]),
+                preset_path=Path(p_str),
+                score=score,
                 rank=rank,
+                midi_note=mn,
+                is_hybrid=is_hyb,
             )
-            for rank, idx in enumerate(top_indices, start=1)
+            for rank, (p_str, score, mn, is_hyb) in enumerate(selected, start=1)
         ]
 
 
@@ -218,6 +322,9 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
 
     if embedder == "acoustic":
         contract = _contract_from_dict(payload["audio_contract"])
+        midi_notes = _parse_midi_notes(
+            payload.get("midi_notes"), default_note=contract.target_midi_note
+        )
         host = SerumHost(
             vst_path=Path(payload["vst_path"]),
             sample_rate=contract.sample_rate,
@@ -230,6 +337,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
         indexed_paths: list[str] = []
+        indexed_midi_notes: list[int] = []
         embeddings_list: list[np.ndarray] = []
         skipped_load = 0
         skipped_invalid = 0
@@ -245,20 +353,22 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
                 skipped_load += 1
                 continue
 
-            audio = host.render_note(contract=contract, normalize=False)
-            if not np.all(np.isfinite(audio)):
-                skipped_invalid += 1
-                continue
+            for note in midi_notes:
+                audio = _render_note_at_midi(host, contract, note)
+                if not np.all(np.isfinite(audio)):
+                    skipped_invalid += 1
+                    continue
 
-            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
-            if rms < min_rms:
-                skipped_silent += 1
-                continue
+                rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+                if rms < min_rms:
+                    skipped_silent += 1
+                    continue
 
-            audio, _ = peak_normalize(audio, target_peak=0.99)
-            emb = ac_embedder.encode([audio], sample_rate=contract.sample_rate)[0]
-            indexed_paths.append(str(preset_path))
-            embeddings_list.append(emb)
+                audio, _ = peak_normalize(audio, target_peak=0.99)
+                emb = ac_embedder.encode([audio], sample_rate=contract.sample_rate)[0]
+                indexed_paths.append(str(preset_path))
+                indexed_midi_notes.append(int(note))
+                embeddings_list.append(emb)
 
             if idx % 50 == 0:
                 elapsed = time.perf_counter() - t0
@@ -278,6 +388,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "worker_id": worker_id,
             "indexed_paths": indexed_paths,
+            "indexed_midi_notes": indexed_midi_notes,
             "embeddings": emb_arr,
             "skipped_load": skipped_load,
             "skipped_invalid": skipped_invalid,
@@ -287,6 +398,9 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
 
     if embedder == "clap":
         contract = _contract_from_dict(payload["audio_contract"])
+        midi_notes = _parse_midi_notes(
+            payload.get("midi_notes"), default_note=contract.target_midi_note
+        )
         host = SerumHost(
             vst_path=Path(payload["vst_path"]),
             sample_rate=contract.sample_rate,
@@ -294,7 +408,8 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
             plugin_name=payload["plugin_name"],
         )
 
-        indexed_paths: list[str] = []
+        indexed_paths = []
+        indexed_midi_notes = []
         pcm_list: list[np.ndarray] = []
         skipped_load = 0
         skipped_invalid = 0
@@ -310,20 +425,22 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
                 skipped_load += 1
                 continue
 
-            audio = host.render_note(contract=contract, normalize=False)
-            if not np.all(np.isfinite(audio)):
-                skipped_invalid += 1
-                continue
+            for note in midi_notes:
+                audio = _render_note_at_midi(host, contract, note)
+                if not np.all(np.isfinite(audio)):
+                    skipped_invalid += 1
+                    continue
 
-            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
-            if rms < min_rms:
-                skipped_silent += 1
-                continue
+                rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+                if rms < min_rms:
+                    skipped_silent += 1
+                    continue
 
-            audio, _ = peak_normalize(audio, target_peak=0.99)
-            pcm = np.clip(np.round(audio * 32767.0), -32768, 32767).astype(np.int16)
-            indexed_paths.append(str(preset_path))
-            pcm_list.append(pcm)
+                audio, _ = peak_normalize(audio, target_peak=0.99)
+                pcm = np.clip(np.round(audio * 32767.0), -32768, 32767).astype(np.int16)
+                indexed_paths.append(str(preset_path))
+                indexed_midi_notes.append(int(note))
+                pcm_list.append(pcm)
 
             if idx % 50 == 0:
                 elapsed = time.perf_counter() - t0
@@ -343,6 +460,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "worker_id": worker_id,
             "indexed_paths": indexed_paths,
+            "indexed_midi_notes": indexed_midi_notes,
             "pcm_audio": pcm_arr,
             "skipped_load": skipped_load,
             "skipped_invalid": skipped_invalid,
@@ -362,6 +480,9 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
             Path(payload["config_path"]) if payload["config_path"] else None
         ),
     )
+    midi_notes = _parse_midi_notes(
+        payload.get("midi_notes"), default_note=cfg.audio_contract.target_midi_note
+    )
     host = SerumHost(
         vst_path=Path(payload["vst_path"]),
         sample_rate=cfg.audio_contract.sample_rate,
@@ -370,8 +491,10 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     indexed_paths = []
+    indexed_midi_notes = []
     embeddings_list: list[np.ndarray] = []
     pending_paths: list[str] = []
+    pending_notes: list[int] = []
     pending_audios: list[np.ndarray] = []
     skipped_load = 0
     skipped_invalid = 0
@@ -387,25 +510,29 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
             skipped_load += 1
             continue
 
-        audio = host.render_note(contract=cfg.audio_contract, normalize=False)
-        if not np.all(np.isfinite(audio)):
-            skipped_invalid += 1
-            continue
+        for note in midi_notes:
+            audio = _render_note_at_midi(host, cfg.audio_contract, note)
+            if not np.all(np.isfinite(audio)):
+                skipped_invalid += 1
+                continue
 
-        rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
-        if rms < min_rms:
-            skipped_silent += 1
-            continue
+            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+            if rms < min_rms:
+                skipped_silent += 1
+                continue
 
-        audio, _ = peak_normalize(audio, target_peak=0.99)
-        pending_paths.append(str(preset_path))
-        pending_audios.append(np.asarray(audio, dtype=np.float32))
+            audio, _ = peak_normalize(audio, target_peak=0.99)
+            pending_paths.append(str(preset_path))
+            pending_notes.append(int(note))
+            pending_audios.append(np.asarray(audio, dtype=np.float32))
 
-        if len(pending_audios) >= batch_size:
-            embeddings_list.extend(_encode_batch(model.encoder, pending_audios, device))
-            indexed_paths.extend(pending_paths)
-            pending_audios.clear()
-            pending_paths.clear()
+            if len(pending_audios) >= batch_size:
+                embeddings_list.extend(_encode_batch(model.encoder, pending_audios, device))
+                indexed_paths.extend(pending_paths)
+                indexed_midi_notes.extend(pending_notes)
+                pending_audios.clear()
+                pending_paths.clear()
+                pending_notes.clear()
 
         if idx % 50 == 0:
             elapsed = time.perf_counter() - t0
@@ -419,6 +546,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
     if pending_audios:
         embeddings_list.extend(_encode_batch(model.encoder, pending_audios, device))
         indexed_paths.extend(pending_paths)
+        indexed_midi_notes.extend(pending_notes)
 
     elapsed = time.perf_counter() - t0
     emb_arr = (
@@ -429,6 +557,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "worker_id": worker_id,
         "indexed_paths": indexed_paths,
+        "indexed_midi_notes": indexed_midi_notes,
         "embeddings": emb_arr,
         "skipped_load": skipped_load,
         "skipped_invalid": skipped_invalid,
@@ -459,6 +588,7 @@ def build_preset_index(
     clap_embedder: ClapAudioEmbedder | None = None,
     extra_presets_dirs: Sequence[Path | str] | None = None,
     preset_manifest: Path | str | None = None,
+    midi_notes: Sequence[int] | str | None = None,
 ) -> PresetIndex:
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
     if embedder not in ("synth", "clap", "acoustic"):
@@ -559,7 +689,11 @@ def build_preset_index(
             f"(discovered={len(all_presets)}, keyword_filter={use_keyword_filter if resolved_manifest is None else False})."
         )
 
+    resolved_midi_notes = _parse_midi_notes(
+        midi_notes, default_note=cfg.audio_contract.target_midi_note
+    )
     indexed_paths: list[str] = []
+    indexed_midi_notes: list[int] = []
     skipped_invalid = 0
     skipped_silent = 0
     batch_sz = max(1, int(encode_batch_size))
@@ -572,7 +706,8 @@ def build_preset_index(
     if embedder == "clap" and workers > 1 and host is None and len(presets) >= 2:
         num_workers = max(1, min(int(workers), len(presets)))
         print(
-            f"Rendering {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"Rendering {len(presets)} Serum 2 presets x {len(resolved_midi_notes)} pitch(es) "
+            f"{resolved_midi_notes} across {num_workers} parallel workers "
             f"(CLAP encoding in main process on '{resolved_device}')..."
         )
         ctx = multiprocessing.get_context("spawn")
@@ -587,6 +722,7 @@ def build_preset_index(
                     "worker_id": w_idx,
                     "preset_paths": [str(p) for p in slice_paths],
                     "audio_contract": contract_dict,
+                    "midi_notes": resolved_midi_notes,
                     "vst_path": str(resolved_vst),
                     "plugin_name": resolved_plugin_name,
                     "backend": backend,
@@ -611,6 +747,7 @@ def build_preset_index(
             skipped_silent += int(res["skipped_silent"])
             if res["indexed_paths"]:
                 indexed_paths.extend(res["indexed_paths"])
+                indexed_midi_notes.extend(res["indexed_midi_notes"])
                 pcm_chunks.append(res["pcm_audio"])
 
         if pcm_chunks:
@@ -642,7 +779,8 @@ def build_preset_index(
     elif embedder == "acoustic" and workers > 1 and host is None and len(presets) >= 2:
         num_workers = max(1, min(int(workers), len(presets)))
         print(
-            f"Indexing {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"Indexing {len(presets)} Serum 2 presets x {len(resolved_midi_notes)} pitch(es) "
+            f"{resolved_midi_notes} across {num_workers} parallel workers "
             f"(embedder='acoustic')..."
         )
         ctx = multiprocessing.get_context("spawn")
@@ -657,6 +795,7 @@ def build_preset_index(
                     "worker_id": w_idx,
                     "preset_paths": [str(p) for p in slice_paths],
                     "audio_contract": contract_dict,
+                    "midi_notes": resolved_midi_notes,
                     "vst_path": str(resolved_vst),
                     "plugin_name": resolved_plugin_name,
                     "backend": backend,
@@ -681,6 +820,7 @@ def build_preset_index(
             skipped_silent += int(res["skipped_silent"])
             if res["indexed_paths"]:
                 indexed_paths.extend(res["indexed_paths"])
+                indexed_midi_notes.extend(res["indexed_midi_notes"])
                 embeddings_chunks.append(res["embeddings"])
 
         embeddings_arr = (
@@ -694,7 +834,8 @@ def build_preset_index(
         num_workers = max(1, min(int(workers), len(presets)))
         worker_device = "cpu" if device is None else device
         print(
-            f"Indexing {len(presets)} Serum 2 presets across {num_workers} parallel workers "
+            f"Indexing {len(presets)} Serum 2 presets x {len(resolved_midi_notes)} pitch(es) "
+            f"{resolved_midi_notes} across {num_workers} parallel workers "
             f"(encoder device='{worker_device}')..."
         )
         ctx = multiprocessing.get_context("spawn")
@@ -710,6 +851,7 @@ def build_preset_index(
                     "preset_paths": [str(p) for p in slice_paths],
                     "checkpoint_path": str(checkpoint_path),
                     "config_path": str(config_path) if config_path is not None else None,
+                    "midi_notes": resolved_midi_notes,
                     "vst_path": str(resolved_vst),
                     "plugin_name": resolved_plugin_name,
                     "backend": backend,
@@ -736,6 +878,7 @@ def build_preset_index(
             skipped_silent += int(res["skipped_silent"])
             if res["indexed_paths"]:
                 indexed_paths.extend(res["indexed_paths"])
+                indexed_midi_notes.extend(res["indexed_midi_notes"])
                 embeddings_chunks.append(res["embeddings"])
 
         embeddings_arr = (
@@ -775,6 +918,7 @@ def build_preset_index(
             return np.stack(embs, axis=0).astype(np.float32)
 
         pending_paths: list[str] = []
+        pending_notes: list[int] = []
         pending_audios: list[np.ndarray] = []
         emb_batches_seq: list[np.ndarray] = []
 
@@ -787,29 +931,34 @@ def build_preset_index(
                 skipped_load += 1
                 continue
 
-            audio = host.render_note(contract=cfg.audio_contract, normalize=False)
-            if not np.all(np.isfinite(audio)):
-                skipped_invalid += 1
-                continue
+            for note in resolved_midi_notes:
+                audio = _render_note_at_midi(host, cfg.audio_contract, note)
+                if not np.all(np.isfinite(audio)):
+                    skipped_invalid += 1
+                    continue
 
-            rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
-            if rms < min_rms:
-                skipped_silent += 1
-                continue
+                rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+                if rms < min_rms:
+                    skipped_silent += 1
+                    continue
 
-            audio, _ = peak_normalize(audio, target_peak=0.99)
-            pending_paths.append(str(preset_path))
-            pending_audios.append(np.asarray(audio, dtype=np.float32))
+                audio, _ = peak_normalize(audio, target_peak=0.99)
+                pending_paths.append(str(preset_path))
+                pending_notes.append(int(note))
+                pending_audios.append(np.asarray(audio, dtype=np.float32))
 
-            if len(pending_audios) >= batch_sz:
-                emb_batches_seq.append(_encode_pending(pending_audios))
-                indexed_paths.extend(pending_paths)
-                pending_audios.clear()
-                pending_paths.clear()
+                if len(pending_audios) >= batch_sz:
+                    emb_batches_seq.append(_encode_pending(pending_audios))
+                    indexed_paths.extend(pending_paths)
+                    indexed_midi_notes.extend(pending_notes)
+                    pending_audios.clear()
+                    pending_paths.clear()
+                    pending_notes.clear()
 
         if pending_audios:
             emb_batches_seq.append(_encode_pending(pending_audios))
             indexed_paths.extend(pending_paths)
+            indexed_midi_notes.extend(pending_notes)
 
         embeddings_arr = (
             np.concatenate(emb_batches_seq, axis=0).astype(np.float32)
@@ -825,10 +974,12 @@ def build_preset_index(
         )
 
     elapsed_total = time.perf_counter() - t_start
+    unique_presets_count = len(set(indexed_paths))
     unique_count = int(len(np.unique(np.round(embeddings_arr, 4), axis=0)))
     print(
-        f"Indexed {len(indexed_paths)} presets ({unique_count} unique embeddings) "
-        f"in {elapsed_total:.1f}s ({len(indexed_paths) / max(elapsed_total, 1e-6):.1f} presets/s) | "
+        f"Indexed {len(indexed_paths)} renders across {unique_presets_count} presets "
+        f"(pitches={resolved_midi_notes}, {unique_count} unique embeddings) "
+        f"in {elapsed_total:.1f}s ({unique_presets_count / max(elapsed_total, 1e-6):.1f} presets/s) | "
         f"skipped_load={skipped_load}, skipped_silent={skipped_silent}, skipped_invalid={skipped_invalid}"
     )
 
@@ -840,7 +991,9 @@ def build_preset_index(
         "schema_version": cfg.schema_version,
         "sample_rate": cfg.audio_contract.sample_rate,
         "use_keyword_filter": use_keyword_filter if resolved_manifest is None else False,
+        "midi_notes": resolved_midi_notes,
         "num_discovered": len(all_presets),
+        "num_unique_presets": unique_presets_count,
         "num_indexed": len(indexed_paths),
         "unique_embeddings": unique_count,
         "skipped_load": skipped_load,
@@ -862,6 +1015,7 @@ def build_preset_index(
         preset_paths=indexed_paths,
         embeddings=embeddings_arr,
         metadata=metadata,
+        midi_notes=indexed_midi_notes if (len(resolved_midi_notes) > 1 or midi_notes is not None) else None,
     )
     index.save(output_path)
     return index
@@ -973,6 +1127,12 @@ def main(argv: list[str] | None = None) -> int:
         default=16,
         help="Batch size for audio encoder inference (default: 16).",
     )
+    parser.add_argument(
+        "--midi-notes",
+        type=str,
+        default="28,32,36",
+        help="Comma-separated MIDI notes to render per preset for pitch-matched retrieval (default: '28,32,36' = E1, G#1, C2).",
+    )
     args = parser.parse_args(argv)
 
     if args.embedder == "synth" and args.checkpoint is None:
@@ -996,10 +1156,13 @@ def main(argv: list[str] | None = None) -> int:
         clap_model_id=args.clap_model,
         extra_presets_dirs=args.extra_presets_dir,
         preset_manifest=args.preset_manifest,
+        midi_notes=args.midi_notes,
     )
     print(
-        f"Saved PresetIndex with {len(index)} presets "
-        f"(embedder={args.embedder}, dim={index.embeddings.shape[1]}) to: {args.output}"
+        f"Saved PresetIndex with {len(index)} rows "
+        f"({index.metadata.get('num_unique_presets', len(index))} unique presets, "
+        f"pitches={index.metadata.get('midi_notes')}, embedder={args.embedder}, "
+        f"dim={index.embeddings.shape[1]}) to: {args.output}"
     )
     return 0
 

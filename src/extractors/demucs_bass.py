@@ -57,11 +57,13 @@ class DemucsBassExtractor(StemExtractor):
         device: str | None = None,
         shifts: int = 1,
         overlap: float = 0.25,
+        seed: int = 0,
     ) -> None:
         self.model_name = model_name
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.shifts = shifts
         self.overlap = overlap
+        self.seed = int(seed)
         self._model: Any = None
 
     def _load_model(self) -> Any:
@@ -123,7 +125,13 @@ class DemucsBassExtractor(StemExtractor):
         from demucs.apply import apply_model
 
         mix_tensor = torch.from_numpy(wav_np).unsqueeze(0).to(self.device)
-        with torch.no_grad():
+        fork_devices = (
+            [mix_tensor.device]
+            if mix_tensor.device.type == "cuda"
+            else []
+        )
+        with torch.no_grad(), torch.random.fork_rng(devices=fork_devices):
+            torch.manual_seed(self.seed)
             # Output shape: (batch=1, num_sources, channels, samples)
             estimates = apply_model(
                 model,

@@ -152,6 +152,7 @@ If you ran Step 1b with `--save-acoustic-index data\preset_index_acoustic.npz`, 
 python -m src.synth.preset_index `
   --preset-manifest data\expanded_presets\catalog.json `
   --embedder acoustic `
+  --midi-notes 28,32,36 `
   --workers 6 `
   --output data\preset_index_acoustic.npz
 ```
@@ -229,6 +230,7 @@ For `--output outputs\predicted_bass.SerumPreset`, the pipeline writes:
 - `--preset-index PATH`: Enable similarity retrieval from a `.npz` index (`data\preset_index_acoustic.npz`).
 - `--blend FLOAT`: Blend between retrieved preset knobs (`0.0`) and neural prediction (`1.0`, default `0.5`).
 - `--top-k INT`: Number of top retrieved presets to audition/compete in refinement (default `12` when `--refine-steps > 0`, else `3`).
+- `--real-preset-fraction FLOAT`: Minimum fraction of retrieved slots reserved for real human-designed presets vs `HYB_*` hybrids (default `0.5`; `1.0` = real presets only).
 - `--refine-steps INT`: Closed-loop Serum-in-the-Loop spectral refinement iterations (e.g., `60`–`100`; `0` disables).
 - `--no-preview`: Skip writing WAV preview files.
 - `--no-vst`: Predict parameters and write `.params.json` without loading `Serum2.vst3`.

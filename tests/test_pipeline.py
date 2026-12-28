@@ -1315,6 +1315,207 @@ def test_sub_invariant_growl_modulation_and_tail_scoring() -> None:
     assert d_sim < d_stut
     assert d_sim < d_long
 
+    # Sub-ratio invariance & mild reverb tolerance:
+    # A real metallic growl with +7 dB hotter mids + gentle decaying reverb tail must beat
+    # a muddy sub-heavy flat drone that cuts off dead dry at 0.60s.
+    gate_reverb = np.where(t < 0.60, 1.0, 0.32 * np.exp(-(t - 0.60) * 6.0)).astype(np.float32)
+    hot_growl_reverb = (
+        (sub_base + 0.42 * np.sin(2.0 * np.pi * 920.0 * t)) * gate_reverb
+    ).astype(np.float32)
+    rng = np.random.default_rng(7)
+    muddy_flat_buzz = (
+        (sub_base + 0.16 * rng.standard_normal(t.shape[0]).astype(np.float32)) * gate_short
+    ).astype(np.float32)
+    d_hot_growl = dist.score(hot_growl_reverb)
+    d_muddy_buzz = dist.score(muddy_flat_buzz)
+    assert d_hot_growl < d_muddy_buzz
+
+
+def test_refinement_top3_finalist_tournament(tmp_path: Path) -> None:
+    """Verify Phase 1b mini-polish lets a better-structured finalist overtake an initially closer preset."""
+    from src.synth.refine import refine_preset_audio
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    sr = cfg.audio_contract.sample_rate
+    t = np.linspace(0.0, 2.0, cfg.audio_contract.num_samples, endpoint=False, dtype=np.float32)
+    gate = np.where(t < 0.60, 1.0, np.exp(-(t - 0.60) * 30.0)).astype(np.float32)
+
+    p_good = tmp_path / "good_growl.SerumPreset"
+    p_mediocre = tmp_path / "mediocre_buzz.SerumPreset"
+    p_bad = tmp_path / "bad_screech.SerumPreset"
+    for p in (p_good, p_mediocre, p_bad):
+        p.write_bytes(b"mock")
+
+    # Target: sub + 900 Hz formant (achievable by p_good when filter_cutoff ~= 0.85)
+    target_audio = (
+        (0.8 * np.sin(2.0 * np.pi * 55.0 * t) + 0.35 * np.sin(2.0 * np.pi * 900.0 * t)) * gate
+    ).astype(np.float32)
+
+    class TournamentMockHost:
+        def __init__(self) -> None:
+            self.preset: str = ""
+            self.params: dict[str, float] = {p.name: 0.5 for p in cfg.parameters}
+            self.params["filter_enable"] = 1.0
+            self.params["osc_b_enable"] = 0.0
+            self.params["sub_enable"] = 1.0
+
+        def load_preset(self, path: Path) -> bool:
+            self.preset = Path(path).name
+            self.params = {p.name: 0.5 for p in cfg.parameters}
+            self.params["filter_enable"] = 1.0
+            self.params["osc_b_enable"] = 0.0
+            self.params["sub_enable"] = 1.0
+            # p_good starts with cutoff slightly off (0.35), while p_mediocre is fixed-formant near 1400 Hz
+            if self.preset == "good_growl.SerumPreset":
+                self.params["filter_cutoff"] = 0.35
+            return True
+
+        def get_schema_params(self, config: SynthConfig) -> dict[str, float]:
+            return dict(self.params)
+
+        def set_schema_params(self, config: SynthConfig, vals: dict[str, float]) -> None:
+            self.params.update(vals)
+
+        def render_note(
+            self,
+            contract: AudioContract,
+            midi_note: int | None = None,
+            note_duration_sec: float | None = None,
+            normalize: bool = False,
+        ) -> np.ndarray:
+            cutoff = float(self.params.get("filter_cutoff", 0.5))
+            if self.preset == "good_growl.SerumPreset":
+                # Smoothly sweeps formant frequency from 300 Hz -> 1100 Hz via filter_cutoff
+                freq = 300.0 + 700.0 * cutoff
+                sig = 0.8 * np.sin(2.0 * np.pi * 55.0 * t) + 0.35 * np.sin(2.0 * np.pi * freq * t)
+            elif self.preset == "mediocre_buzz.SerumPreset":
+                # Stuck at wrong formant 1450 Hz regardless of cutoff
+                sig = 0.8 * np.sin(2.0 * np.pi * 55.0 * t) + 0.35 * np.sin(2.0 * np.pi * 1450.0 * t)
+            else:
+                # Wrong 4200 Hz screech
+                sig = 0.8 * np.sin(2.0 * np.pi * 55.0 * t) + 0.45 * np.sin(2.0 * np.pi * 4200.0 * t)
+            out = (sig * gate).astype(np.float32)
+            if normalize:
+                out = out / max(float(np.max(np.abs(out))), 1e-7) * 0.99
+            return out
+
+    host = TournamentMockHost()
+    res = refine_preset_audio(
+        host=host,  # type: ignore[arg-type]
+        config=cfg,
+        target_audio=target_audio,
+        candidate_presets=[p_mediocre, p_good, p_bad],
+        steps=40,
+        seed=12,
+        show_progress=False,
+    )
+    assert res.best_preset_path == p_good
+    assert res.final_loss < res.initial_loss
+    assert res.steps_run == 40
+    assert len(res.phase1_rankings) == 3
+    assert len(res.runner_up_audios) == 2
+    assert all(p != p_good for p, _loss, _aud in res.runner_up_audios)
+
+
+def test_multipitch_preset_index_dedup_and_real_quota(tmp_path: Path) -> None:
+    """Verify multi-pitch indexing loads once per preset, deduplicates queries, and enforces real-preset quota."""
+    from src.synth.preset_index import PresetIndex, build_preset_index
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    sr = cfg.audio_contract.sample_rate
+    t = np.linspace(0.0, 2.0, cfg.audio_contract.num_samples, endpoint=False, dtype=np.float32)
+
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+    p_real_a = presets_dir / "BS - Real Growl A.SerumPreset"
+    p_real_b = presets_dir / "BS - Real Growl B.SerumPreset"
+    p_hyb_1 = presets_dir / "HYB_W00_00001_VAR.SerumPreset"
+    p_hyb_2 = presets_dir / "HYB_W00_00002_FLT.SerumPreset"
+    p_hyb_3 = presets_dir / "HYB_W00_00003_OSC.SerumPreset"
+    for p in (p_real_a, p_real_b, p_hyb_1, p_hyb_2, p_hyb_3):
+        p.write_bytes(b"mock")
+
+    class MultiPitchMockHost:
+        def __init__(self) -> None:
+            self.load_calls = 0
+            self.current: str = ""
+
+        def load_preset(self, path: Path) -> bool:
+            self.load_calls += 1
+            self.current = Path(path).name
+            return True
+
+        def render_note(
+            self,
+            contract: AudioContract,
+            midi_note: int | None = None,
+            normalize: bool = False,
+        ) -> np.ndarray:
+            note = midi_note if midi_note is not None else contract.target_midi_note
+            f0 = 440.0 * (2.0 ** ((note - 69) / 12.0))
+            # Give each preset a distinct harmonic formant frequency
+            formant_map = {
+                "BS - Real Growl A.SerumPreset": 900.0,
+                "BS - Real Growl B.SerumPreset": 1300.0,
+                "HYB_W00_00001_VAR.SerumPreset": 920.0,
+                "HYB_W00_00002_FLT.SerumPreset": 950.0,
+                "HYB_W00_00003_OSC.SerumPreset": 980.0,
+            }
+            ff = formant_map[self.current]
+            sig = (0.7 * np.sin(2.0 * np.pi * f0 * t) + 0.3 * np.sin(2.0 * np.pi * ff * t)).astype(
+                np.float32
+            )
+            return sig
+
+    host = MultiPitchMockHost()
+    out_npz = tmp_path / "multi_pitch.npz"
+    idx = build_preset_index(
+        output_path=out_npz,
+        presets_dir=presets_dir,
+        config=cfg,
+        use_keyword_filter=False,
+        embedder="acoustic",
+        host=host,  # type: ignore[arg-type]
+        midi_notes=[28, 32, 36],
+    )
+    # 5 presets loaded ONCE each, rendered at 3 MIDI notes -> 15 rows
+    assert host.load_calls == 5
+    assert len(idx) == 15
+    assert idx.metadata["midi_notes"] == [28, 32, 36]
+    assert idx.metadata["num_unique_presets"] == 5
+
+    # Round-trip save/load preserves midi_notes
+    loaded = PresetIndex.load(out_npz)
+    assert loaded.midi_notes is not None
+    assert loaded.midi_notes.shape == (15,)
+
+    # Query with a synthetic E1 (MIDI 28) + 920 Hz clip -> deduplicates to unique presets
+    from src.model.acoustic_encoder import AcousticAudioEmbedder
+
+    emb = AcousticAudioEmbedder(sample_rate=sr, duration_sec=2.0)
+    f_e1 = 440.0 * (2.0 ** ((28 - 69) / 12.0))
+    query_wav = (
+        0.7 * np.sin(2.0 * np.pi * f_e1 * t) + 0.3 * np.sin(2.0 * np.pi * 920.0 * t)
+    ).astype(np.float32)
+    q_vec = emb.encode([query_wav], sample_rate=sr)[0]
+
+    matches_all = loaded.query(q_vec, top_k=4, real_min_fraction=0.0)
+    assert len(matches_all) == 4
+    assert len({m.preset_path for m in matches_all}) == 4  # strictly deduplicated across pitches
+    assert matches_all[0].midi_note == 28  # matched E1 register without resampling!
+
+    # Enforce real_min_fraction=0.5 -> at least 2 of 4 matches must be real (non-HYB) presets
+    matches_bal = loaded.query(q_vec, top_k=4, real_min_fraction=0.5)
+    assert len(matches_bal) == 4
+    assert sum(not m.is_hybrid for m in matches_bal) >= 2
+
+    # Enforce real_min_fraction=1.0 -> ONLY real presets returned
+    matches_real = loaded.query(q_vec, top_k=4, real_min_fraction=1.0)
+    assert len(matches_real) == 2
+    assert all(not m.is_hybrid for m in matches_real)
+
+
+
 
 
 

@@ -2,17 +2,19 @@
 
 Refines a starting Serum 2 preset (or multi-start set of retrieved presets)
 directly against a target Dry One-Shot audio clip by repeatedly rendering
-through `SerumHost` and minimizing a fast multi-resolution perceptual spectral
-distance (~2-4 ms/eval on CPU):
+through `SerumHost` and minimizing a fast sub-ratio-invariant perceptual
+spectral distance (~3-5 ms/eval on CPU):
 
-1. Phase 1 (Multi-Start Tournament):
+1. Phase 1 (Multi-Start Screening):
    Evaluates candidate `.SerumPreset` files (both pure preset knobs and
-   optional neural-blended knobs) and selects the lowest-distance starting
-   preset/parameter state.
-2. Phase 2 (Adaptive `(1+1)-ES` + Targeted Coordinate Moves):
-   Performs strictly monotone derivative-free optimization over active,
-   un-gated continuous parameters with adaptive step size `sigma` and
-   periodic 1-2 knob coordinate moves for sharp resonant peaks.
+   optional neural-blended knobs) over the active hit window.
+2. Phase 1b (Top-3 Finalist Mini-Polish Tournament, when `steps >= 30`):
+   Gives the top 2-3 distinct Phase 1 finalists a brief adaptive `(1+1)-ES`
+   warm-up so strong wavetable/filter matches aren't eliminated by a single
+   misaligned cutoff/macro/release knob.
+3. Phase 2 (Deep Polish on Winning Finalist):
+   Spends the remaining render budget on strictly monotone `(1+1)-ES` +
+   targeted 1-2 knob coordinate moves on the winning finalist.
 """
 
 from __future__ import annotations
@@ -86,36 +88,44 @@ class RefinementResult:
     extra_params: dict[str, float] = field(default_factory=dict)
     render_midi_note: int | None = None
     render_note_duration_sec: float | None = None
+    phase1_rankings: list[dict[str, Any]] = field(default_factory=list)
+    runner_up_audios: list[tuple[Path, float, np.ndarray]] = field(default_factory=list)
 
 
 class MultiResolutionSpectralDistance:
-    """Fast multi-resolution perceptual spectral + tonal + envelope distance.
+    """Fast sub-ratio-invariant multi-resolution perceptual spectral distance.
 
-    Evaluates distance strictly over the target clip's detected active duration
-    `[0, active_end]` (onset-aligned, clamped to `[min(0.25s, len), 1.6s]`) so
-    a short sliced hit padded with silence is not penalized against a sustained
-    Serum render lasting past the target's end.
+    Evaluates all spectral, formant, centroid-sweep, crest-factor, envelope, and
+    modulation features strictly over the target clip's active hit `[0, active_end]`
+    so hard-sliced Stage 2 zero-padding never disqualifies presets with natural
+    reverb/release decay.
 
-    Precomputes all target representations in `__init__` so each `score()` call
-    runs in ~2-4 ms on CPU.
+    Independently normalizes the `<250 Hz` sub band and `>=250 Hz` growl/formant
+    band so Demucs `bass_full` sub-to-growl level bias neither punishes genuine
+    growls nor lets Phase 2 cheat by muting oscillators or closing the filter.
+    A separate bounded hinge tail term (`[active_end + 0.12s, active_end + 0.45s]`)
+    tolerates natural decay while still penalizing runaway sustains.
     """
 
-    _SCALES: tuple[tuple[int, int, int], ...] = (
-        (512, 128, 48),   # crisp transient / attack resolution
-        (2048, 512, 64),  # deep bass / formant resolution
+    _SCALES: tuple[tuple[int, int], ...] = (
+        (512, 128),   # crisp transient / attack resolution
+        (2048, 512),  # deep bass / formant resolution
     )
-    _BAND_EDGES_HZ: tuple[tuple[float, float], ...] = (
-        (25.0, 120.0),     # sub
-        (120.0, 500.0),    # low-mid
-        (500.0, 2500.0),   # growl / formant mid
-        (2500.0, 16000.0), # presence / high-fizz
+    _GROWL_SUB_BANDS_HZ: tuple[tuple[float, float], ...] = (
+        (250.0, 600.0),
+        (600.0, 1500.0),
+        (1500.0, 4000.0),
+        (4000.0, 16000.0),
     )
     _ENV_BINS: int = 16
+    _TRAJ_BINS: int = 12
     _ACTIVE_THRESHOLD_DB: float = -28.0
     _MIN_ACTIVE_SEC: float = 0.25
-    _MAX_ACTIVE_SEC: float = 1.6
-    _TAIL_PAD_SEC: float = 0.35
+    _MAX_ACTIVE_SEC: float = 1.60
+    _TAIL_GRACE_START_SEC: float = 0.12
+    _TAIL_PAD_SEC: float = 0.45
     _GROWL_F_MIN_HZ: float = 250.0
+    _SUB_N_MELS: int = 24
     _GROWL_N_MELS: int = 40
 
     def __init__(
@@ -139,79 +149,86 @@ class MultiResolutionSpectralDistance:
             raise ValueError("target_audio contains NaN or Inf values.")
 
         target_mono = _align_to_onset(target_mono, self.sample_rate)
+        n_total = int(target_mono.shape[0])
         self.active_end_samples: int = self._detect_active_end(target_mono)
         self.active_duration_sec: float = self.active_end_samples / float(self.sample_rate)
-        # Include a short post-note tail window so sustained/ringing tails are penalized
-        # once Serum's MIDI note duration is matched to `active_duration_sec`.
-        tail_samples = int(round(self._TAIL_PAD_SEC * self.sample_rate))
+
+        # Tail RMS window for detecting runaway sustains (does NOT enter spectral terms)
+        self.tail_start_samples: int = min(
+            n_total,
+            self.active_end_samples + int(round(self._TAIL_GRACE_START_SEC * self.sample_rate)),
+        )
         self.score_end_samples: int = min(
-            int(target_mono.shape[0]),
-            self.active_end_samples + tail_samples,
+            n_total,
+            self.active_end_samples + int(round(self._TAIL_PAD_SEC * self.sample_rate)),
         )
 
-        target_act = pad_or_trim(target_mono, self.score_end_samples)
-        peak = float(np.max(np.abs(target_act)))
-        if peak > 1e-7:
-            target_act = (target_act / peak).astype(np.float32, copy=False)
-
-        # Precompute STFT windows, Mel filterbanks, >250 Hz growl filterbank, and 4-band slices
-        self._windows: list[torch.Tensor] = []
-        self._mel_bases: list[torch.Tensor] = []
         nyquist = self.sample_rate / 2.0
         f_max = min(16000.0, nyquist)
-        for n_fft, _hop, n_mels in self._SCALES:
-            self._windows.append(torch.hann_window(n_fft, dtype=torch.float32))
-            self._mel_bases.append(
-                build_mel_filterbank(
-                    sample_rate=self.sample_rate,
-                    n_fft=n_fft,
-                    n_mels=n_mels,
-                    f_min=min(25.0, f_max * 0.5),
-                    f_max=f_max,
-                )
-            )
+        f_split = min(self._GROWL_F_MIN_HZ, f_max * 0.5)
 
-        coarse_n_fft, coarse_hop, _ = self._SCALES[-1]
+        self._windows: list[torch.Tensor] = []
+        self._lo_masks_t: list[torch.Tensor] = []
+        self._hi_masks_t: list[torch.Tensor] = []
+        for n_fft, _hop in self._SCALES:
+            self._windows.append(torch.hann_window(n_fft, dtype=torch.float32))
+            f_scale = np.linspace(0.0, nyquist, n_fft // 2 + 1, dtype=np.float64)
+            lo_m = (f_scale >= min(25.0, f_split * 0.5)) & (f_scale < f_split)
+            hi_m = (f_scale >= f_split) & (f_scale <= f_max)
+            if not np.any(lo_m):
+                lo_m[0] = True
+            if not np.any(hi_m):
+                hi_m[-1] = True
+            self._lo_masks_t.append(torch.from_numpy(lo_m))
+            self._hi_masks_t.append(torch.from_numpy(hi_m))
+
+        coarse_n_fft, coarse_hop = self._SCALES[-1]
         self._coarse_frame_rate_hz: float = float(self.sample_rate) / float(coarse_hop)
+        self._sub_mel_basis: torch.Tensor = build_mel_filterbank(
+            sample_rate=self.sample_rate,
+            n_fft=coarse_n_fft,
+            n_mels=self._SUB_N_MELS,
+            f_min=min(25.0, f_split * 0.5),
+            f_max=f_split,
+        )
         self._growl_mel_basis: torch.Tensor = build_mel_filterbank(
             sample_rate=self.sample_rate,
             n_fft=coarse_n_fft,
             n_mels=self._GROWL_N_MELS,
-            f_min=min(self._GROWL_F_MIN_HZ, f_max * 0.5),
+            f_min=f_split,
             f_max=f_max,
         )
+
         freqs = np.linspace(0.0, nyquist, coarse_n_fft // 2 + 1, dtype=np.float64)
-        self._growl_freq_mask = (freqs >= self._GROWL_F_MIN_HZ) & (freqs <= f_max)
-        self._band_slices: list[tuple[int, int]] = []
-        for idx, (f_lo, f_hi) in enumerate(self._BAND_EDGES_HZ):
+        self._sub_freq_mask = (freqs >= min(25.0, f_split * 0.5)) & (freqs < f_split)
+        self._growl_freq_mask = (freqs >= f_split) & (freqs <= f_max)
+        self._formant_freq_mask = (freqs >= f_split) & (freqs <= min(4000.0, f_max))
+        if not np.any(self._formant_freq_mask):
+            self._formant_freq_mask = self._growl_freq_mask.copy()
+
+        self._growl_log_freqs = (
+            np.log2(np.maximum(freqs[self._growl_freq_mask], f_split) / max(f_split, 1.0)) / 6.0
+        )
+        self._growl_sub_slices: list[tuple[int, int]] = []
+        for idx, (f_lo, f_hi) in enumerate(self._GROWL_SUB_BANDS_HZ):
             hi_bound = min(f_hi, nyquist)
-            if idx == len(self._BAND_EDGES_HZ) - 1:
+            if idx == len(self._GROWL_SUB_BANDS_HZ) - 1:
                 bins = np.flatnonzero((freqs >= f_lo) & (freqs <= hi_bound))
             else:
                 bins = np.flatnonzero((freqs >= f_lo) & (freqs < hi_bound))
             if bins.size > 0:
-                self._band_slices.append((int(bins[0]), int(bins[-1]) + 1))
+                self._growl_sub_slices.append((int(bins[0]), int(bins[-1]) + 1))
             else:
-                self._band_slices.append((0, 0))
+                self._growl_sub_slices.append((0, 0))
 
         self._env_edges = np.linspace(
-            0, self.score_end_samples, self._ENV_BINS + 1, dtype=np.int64
+            0, self.active_end_samples, self._ENV_BINS + 1, dtype=np.int64
         )
 
-        # Precompute target features across all scales, bands, >250 Hz growl, modulation, and envelope
+        # Precompute target representations once
         with torch.no_grad():
-            (
-                self._target_mel_dbs,
-                self._target_log_mags,
-                self._target_log_mag_norms,
-                self._target_band_lin,
-                self._target_band_log,
-                self._target_growl_mel_db,
-                self._target_growl_env,
-                self._target_growl_mod,
-                self._target_growl_gate,
-            ) = self._extract_spectral_features(target_act)
-        self._target_env_lin, self._target_env_db = self._extract_envelope(target_act)
+            self._target = self._extract_features(target_mono)
+        self._target_growl_gate: float = float(self._target["growl_gate"])
 
     def _detect_active_end(self, aligned_audio: np.ndarray) -> int:
         n_samples = int(aligned_audio.shape[0])
@@ -249,34 +266,41 @@ class MultiResolutionSpectralDistance:
 
         return max(1, int(np.clip(raw_end, min_samples, max_samples)))
 
-    def _extract_spectral_features(
-        self,
-        active_audio: np.ndarray,
-    ) -> tuple[
-        list[torch.Tensor],
-        list[torch.Tensor],
-        list[float],
-        np.ndarray,
-        np.ndarray,
-        torch.Tensor,
-        np.ndarray,
-        np.ndarray,
-        float,
-    ]:
-        wav_base = torch.from_numpy(np.ascontiguousarray(active_audio, dtype=np.float32))
+    def _extract_features(self, aligned_full: np.ndarray) -> dict[str, Any]:
+        active_audio = pad_or_trim(aligned_full, self.active_end_samples)
+        peak = float(np.max(np.abs(active_audio)))
+        if peak > 1e-7:
+            active_norm = (active_audio / peak).astype(np.float32, copy=False)
+        else:
+            active_norm = active_audio.astype(np.float32, copy=False)
+
+        # Post-note tail RMS ratio (for detecting runaway sustains without penalizing reverb)
+        act_rms = math.sqrt(float(np.mean(active_norm.astype(np.float64) ** 2)) + 1e-12)
+        if (
+            self.score_end_samples > self.tail_start_samples + 64
+            and int(aligned_full.shape[0]) > self.tail_start_samples
+            and peak > 1e-7
+        ):
+            tail_end = min(int(aligned_full.shape[0]), self.score_end_samples)
+            tail_seg = aligned_full[self.tail_start_samples : tail_end].astype(np.float64) / peak
+            tail_rms = math.sqrt(float(np.mean(tail_seg * tail_seg)) + 1e-12)
+            tail_ratio = tail_rms / max(act_rms, 1e-6)
+        else:
+            tail_ratio = 0.0
+
+        wav_base = torch.from_numpy(np.ascontiguousarray(active_norm, dtype=np.float32))
         n_act = int(wav_base.shape[0])
 
-        mel_dbs: list[torch.Tensor] = []
-        log_mags: list[torch.Tensor] = []
-        log_mag_norms: list[float] = []
+        lo_log_norms: list[torch.Tensor] = []
+        hi_log_norms: list[torch.Tensor] = []
         coarse_power: torch.Tensor | None = None
 
-        for scale_idx, (n_fft, hop_length, _n_mels) in enumerate(self._SCALES):
-            if n_act < n_fft:
-                wav = torch.nn.functional.pad(wav_base, (0, n_fft - n_act))
-            else:
-                wav = wav_base
-
+        for scale_idx, (n_fft, hop_length) in enumerate(self._SCALES):
+            wav = (
+                torch.nn.functional.pad(wav_base, (0, n_fft - n_act))
+                if n_act < n_fft
+                else wav_base
+            )
             stft = torch.stft(
                 wav,
                 n_fft=n_fft,
@@ -288,42 +312,89 @@ class MultiResolutionSpectralDistance:
             )
             power = stft.real.pow(2) + stft.imag.pow(2)  # (F, T)
             mag = torch.sqrt(power + 1e-12)
-            log_mag = torch.log1p(mag)
 
-            mel = torch.matmul(self._mel_bases[scale_idx], power)  # (M, T)
-            mel_peak = mel.max().clamp_min(1e-10)
-            mel_db = 10.0 * torch.log10((mel / mel_peak).clamp_min(1e-6))
-
-            mel_dbs.append(mel_db)
-            log_mags.append(log_mag)
-            log_mag_norms.append(float(torch.linalg.norm(log_mag).item()))
+            # Independently unit-normalized sub (<250 Hz) and growl (>=250 Hz) STFTs
+            lm_lo = torch.log1p(mag[self._lo_masks_t[scale_idx]])
+            lm_hi = torch.log1p(mag[self._hi_masks_t[scale_idx]])
+            lo_log_norms.append(lm_lo / torch.linalg.norm(lm_lo).clamp_min(1e-6))
+            hi_log_norms.append(lm_hi / torch.linalg.norm(lm_hi).clamp_min(1e-6))
 
             if scale_idx == len(self._SCALES) - 1:
                 coarse_power = power
 
         assert coarse_power is not None
-        band_energies = np.empty(len(self._band_slices), dtype=np.float64)
-        for i, (s, e) in enumerate(self._band_slices):
-            band_energies[i] = float(coarse_power[s:e].sum().item()) if e > s else 0.0
 
-        total_band_energy = float(np.sum(band_energies))
-        if total_band_energy > 1e-12:
-            band_lin = (band_energies / total_band_energy).astype(np.float32)
-        else:
-            band_lin = np.full(len(self._band_slices), 0.25, dtype=np.float32)
-        band_log = (np.log10(band_lin.astype(np.float64) + 1e-4) / 4.0).astype(np.float32)
+        # Sub-band Mel (25-250 Hz), normalized to sub peak
+        sub_mel = torch.matmul(self._sub_mel_basis, coarse_power)
+        sub_peak = sub_mel.max().clamp_min(1e-10)
+        sub_mel_db = 10.0 * torch.log10((sub_mel / sub_peak).clamp_min(1e-6))
 
-        # Independently normalized >250 Hz growl-band Mel + temporal envelope + modulation spectrum
+        # Growl-band Mel (250-16k Hz), normalized to growl peak + per-frame mean-centered shape
         growl_mel = torch.matmul(self._growl_mel_basis, coarse_power)
         growl_peak = growl_mel.max().clamp_min(1e-10)
         growl_mel_db = 10.0 * torch.log10((growl_mel / growl_peak).clamp_min(1e-6))
+        growl_frame_shape = growl_mel_db - growl_mel_db.mean(dim=0, keepdim=True)
+        growl_mean_shape = growl_frame_shape.mean(dim=1)
 
         coarse_np = coarse_power.numpy()
+        sub_pow_total = float(np.sum(coarse_np[self._sub_freq_mask], dtype=np.float64))
         growl_frame_power = np.sum(coarse_np[self._growl_freq_mask], axis=0, dtype=np.float64)
-        growl_ratio = float(np.sum(growl_frame_power)) / (total_band_energy + 1e-12)
+        growl_pow_total = float(np.sum(growl_frame_power))
+        total_pow = sub_pow_total + growl_pow_total + 1e-12
+        growl_ratio = growl_pow_total / total_pow
         growl_gate = float(np.clip((np.log10(growl_ratio + 1e-7) + 4.5) / 2.5, 0.0, 1.0))
 
         growl_frame_rms = np.sqrt(np.maximum(growl_frame_power, 0.0) + 1e-12)
+        growl_frame_w = (growl_frame_rms / (float(np.max(growl_frame_rms)) + 1e-10)).astype(
+            np.float32
+        )
+
+        # Within-growl 4-band balance (250-600, 600-1500, 1500-4000, 4000-16000 Hz)
+        gsb = np.empty(len(self._growl_sub_slices), dtype=np.float64)
+        for i, (s, e) in enumerate(self._growl_sub_slices):
+            gsb[i] = float(coarse_np[s:e].sum()) if e > s else 0.0
+        gsb_tot = float(np.sum(gsb))
+        if gsb_tot > 1e-12:
+            gsb_lin = (gsb / gsb_tot).astype(np.float32)
+        else:
+            gsb_lin = np.full(len(self._growl_sub_slices), 0.25, dtype=np.float32)
+        gsb_log = (np.log10(gsb_lin.astype(np.float64) + 1e-4) / 4.0).astype(np.float32)
+
+        # >250 Hz log-frequency centroid trajectory across 12 temporal bins (vocal vowel sweep)
+        g_pow_frames = coarse_np[self._growl_freq_mask]
+        cent_frames = (self._growl_log_freqs[:, None] * g_pow_frames).sum(axis=0) / (
+            growl_frame_power + 1e-12
+        )
+        t_edges = np.linspace(0, cent_frames.size, self._TRAJ_BINS + 1, dtype=np.int64)
+        cent_traj = np.empty(self._TRAJ_BINS, dtype=np.float32)
+        for i in range(self._TRAJ_BINS):
+            ts = int(t_edges[i])
+            te = max(ts + 1, int(t_edges[i + 1]))
+            seg_c = cent_frames[ts : min(te, cent_frames.size)]
+            seg_w = growl_frame_power[ts : min(te, cent_frames.size)] + 1e-12
+            cent_traj[i] = float(np.sum(seg_c * seg_w) / np.sum(seg_w)) if seg_c.size else 0.0
+
+        # Bounded 250-4000 Hz spectral crest factor (10*log10(max/mean)) + formant shape flux
+        active_g_frames = growl_frame_w >= 0.15
+        if not np.any(active_g_frames):
+            active_g_frames = np.ones_like(growl_frame_w, dtype=bool)
+        p_form = coarse_np[self._formant_freq_mask][:, active_g_frames]
+        crest_db = float(
+            np.mean(
+                10.0
+                * np.log10(
+                    (np.max(p_form, axis=0) + 1e-12) / (np.mean(p_form, axis=0) + 1e-12)
+                )
+            )
+        )
+        gfs_np = growl_frame_shape.numpy()[:, active_g_frames]
+        shape_flux = (
+            float(np.mean(np.abs(np.diff(gfs_np, axis=1)))) / 10.0
+            if gfs_np.shape[1] > 1
+            else 0.0
+        )
+
+        # Growl envelope & modulation strictly inside active hit
         g_edges = np.linspace(0, growl_frame_rms.size, self._ENV_BINS + 1, dtype=np.int64)
         g_env = np.empty(self._ENV_BINS, dtype=np.float64)
         for i in range(self._ENV_BINS):
@@ -336,17 +407,30 @@ class MultiResolutionSpectralDistance:
             growl_frame_rms, frame_rate_hz=self._coarse_frame_rate_hz
         )
 
-        return (
-            mel_dbs,
-            log_mags,
-            log_mag_norms,
-            band_lin,
-            band_log,
-            growl_mel_db,
-            g_env_norm,
-            growl_mod,
-            growl_gate,
-        )
+        # Active full-band temporal envelope
+        env_lin, env_db = self._extract_envelope(active_norm)
+
+        return {
+            "lo_log_norms": lo_log_norms,
+            "hi_log_norms": hi_log_norms,
+            "sub_mel_db": sub_mel_db,
+            "growl_mel_db": growl_mel_db,
+            "growl_frame_shape": growl_frame_shape,
+            "growl_mean_shape": growl_mean_shape,
+            "growl_frame_w": torch.from_numpy(growl_frame_w),
+            "growl_gate": growl_gate,
+            "growl_ratio": growl_ratio,
+            "gsb_lin": gsb_lin,
+            "gsb_log": gsb_log,
+            "cent_traj": cent_traj,
+            "crest_db": crest_db,
+            "shape_flux": shape_flux,
+            "growl_env": g_env_norm,
+            "growl_mod": growl_mod,
+            "env_lin": env_lin,
+            "env_db": env_db,
+            "tail_ratio": tail_ratio,
+        }
 
     def _extract_envelope(self, active_audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         sq = active_audio.astype(np.float64) * active_audio.astype(np.float64)
@@ -365,7 +449,7 @@ class MultiResolutionSpectralDistance:
         return env_lin, env_db
 
     def score(self, candidate_audio: np.ndarray) -> float:
-        """Compute scalar multi-resolution spectral distance (0.0 = identical)."""
+        """Compute scalar sub-ratio-invariant perceptual distance (0.0 = identical)."""
         raw = (
             candidate_audio.detach().cpu().numpy()
             if isinstance(candidate_audio, torch.Tensor)
@@ -376,65 +460,112 @@ class MultiResolutionSpectralDistance:
             return _INVALID_NON_FINITE_LOSS
 
         cand_mono = _align_to_onset(cand_mono, self.sample_rate)
-        cand_act = pad_or_trim(cand_mono, self.score_end_samples)
-        peak = float(np.max(np.abs(cand_act)))
-        if peak < 1e-7:
+        cand_act_peak = float(np.max(np.abs(pad_or_trim(cand_mono, self.active_end_samples))))
+        if cand_act_peak < 1e-7:
             return _INVALID_SILENT_LOSS
-        cand_act = (cand_act / peak).astype(np.float32, copy=False)
+
+        t = self._target
+        gw = self._target_growl_gate
 
         with torch.no_grad():
-            (
-                cand_mel_dbs,
-                cand_log_mags,
-                _norms,
-                cand_band_lin,
-                cand_band_log,
-                cand_growl_mel_db,
-                cand_growl_env,
-                cand_growl_mod,
-                _cand_growl_gate,
-            ) = self._extract_spectral_features(cand_act)
-            mel_l1_sum = 0.0
-            sc_sum = 0.0
-            for idx in range(len(self._SCALES)):
-                mel_l1_sum += (
-                    float(torch.mean(torch.abs(cand_mel_dbs[idx] - self._target_mel_dbs[idx])).item())
-                    / 60.0
+            c = self._extract_features(cand_mono)
+
+            # 1. Sub / low-end (<250 Hz): independently normalized Mel + unit-norm STFT
+            loss_sub_mel = (
+                float(torch.mean(torch.abs(c["sub_mel_db"] - t["sub_mel_db"])).item()) / 60.0
+            )
+            n_scales = float(len(self._SCALES))
+            loss_sub_sc = (
+                sum(
+                    float(
+                        torch.linalg.norm(c["lo_log_norms"][i] - t["lo_log_norms"][i]).item()
+                    )
+                    for i in range(len(self._SCALES))
                 )
-                diff_norm = float(
-                    torch.linalg.norm(cand_log_mags[idx] - self._target_log_mags[idx]).item()
+                / n_scales
+            )
+            loss_sub = 0.60 * loss_sub_mel + 0.40 * loss_sub_sc
+
+            # 2. Growl / formant timbre (>=250 Hz): 100% invariant to sub-vs-growl volume ratio
+            w_f = t["growl_frame_w"].unsqueeze(0)  # (1, T)
+            w_denom = float(w_f.sum().item()) * float(self._GROWL_N_MELS) + 1e-6
+            loss_g_fshape = (
+                float(
+                    (torch.abs(c["growl_frame_shape"] - t["growl_frame_shape"]) * w_f)
+                    .sum()
+                    .item()
                 )
-                sc_sum += diff_norm / (self._target_log_mag_norms[idx] + 1e-6)
-            loss_growl_mel = (
-                float(torch.mean(torch.abs(cand_growl_mel_db - self._target_growl_mel_db)).item())
-                / 60.0
+                / w_denom
+                / 20.0
+            )
+            loss_g_mshape = (
+                float(torch.mean(torch.abs(c["growl_mean_shape"] - t["growl_mean_shape"])).item())
+                / 20.0
+            )
+            loss_g_mel_abs = (
+                float(torch.mean(torch.abs(c["growl_mel_db"] - t["growl_mel_db"])).item()) / 60.0
+            )
+            loss_g_sc = (
+                sum(
+                    float(
+                        torch.linalg.norm(c["hi_log_norms"][i] - t["hi_log_norms"][i]).item()
+                    )
+                    for i in range(len(self._SCALES))
+                )
+                / n_scales
             )
 
-        n_scales = float(len(self._SCALES))
-        loss_mel = mel_l1_sum / n_scales
-        loss_sc = sc_sum / n_scales
+        # Centroid sweep contour (absolute + mean-removed arc)
+        loss_cent_abs = float(np.mean(np.abs(c["cent_traj"] - t["cent_traj"])))
+        t_arc = t["cent_traj"] - float(np.mean(t["cent_traj"]))
+        c_arc = c["cent_traj"] - float(np.mean(c["cent_traj"]))
+        loss_cent_arc = float(np.mean(np.abs(c_arc - t_arc)))
 
-        band_lin_l1 = float(np.mean(np.abs(cand_band_lin - self._target_band_lin)))
-        band_log_l1 = float(np.mean(np.abs(cand_band_log - self._target_band_log)))
-        loss_bands = 0.5 * band_lin_l1 + 0.5 * band_log_l1
-
-        cand_env_lin, cand_env_db = self._extract_envelope(cand_act)
-        env_lin_l1 = float(np.mean(np.abs(cand_env_lin - self._target_env_lin)))
-        env_db_l1 = float(np.mean(np.abs(cand_env_db - self._target_env_db)))
-        loss_env = 0.5 * env_lin_l1 + 0.5 * env_db_l1
-
-        loss_growl_env = float(np.mean(np.abs(cand_growl_env - self._target_growl_env)))
-        loss_growl_mod = float(np.mean(np.abs(cand_growl_mod - self._target_growl_mod)))
-        growl_loss = (
-            0.9 * loss_growl_mel + 0.55 * loss_growl_env + 0.55 * loss_growl_mod
+        # Bounded spectral crest factor (metallic/formant resonance), shape flux, & growl sub-bands
+        loss_crest = abs(float(c["crest_db"]) - float(t["crest_db"])) / 10.0
+        loss_flux = abs(float(c["shape_flux"]) - float(t["shape_flux"]))
+        loss_gsb = 0.5 * float(np.mean(np.abs(c["gsb_lin"] - t["gsb_lin"]))) + 0.5 * float(
+            np.mean(np.abs(c["gsb_log"] - t["gsb_log"]))
         )
 
+        # Growl envelope, modulation spectrum, and collapse guard
+        loss_g_env = float(np.mean(np.abs(c["growl_env"] - t["growl_env"])))
+        loss_g_mod = float(np.mean(np.abs(c["growl_mod"] - t["growl_mod"])))
+        loss_g_collapse = max(0.0, gw - float(c["growl_gate"]) - 0.15)
+
+        loss_growl = (
+            0.55 * loss_g_fshape
+            + 0.35 * loss_g_mshape
+            + 0.30 * loss_g_mel_abs
+            + 0.35 * loss_g_sc
+            + 0.45 * loss_cent_abs
+            + 0.55 * loss_cent_arc
+            + 0.45 * loss_crest
+            + 0.30 * loss_flux
+            + 0.30 * loss_gsb
+            + 0.40 * loss_g_env
+            + 0.50 * loss_g_mod
+            + 0.60 * loss_g_collapse
+        )
+
+        # 3. Full-band active envelope + forgiving sub/growl ratio guard + runaway-tail hinge
+        loss_env = 0.5 * float(np.mean(np.abs(c["env_lin"] - t["env_lin"]))) + 0.5 * float(
+            np.mean(np.abs(c["env_db"] - t["env_db"]))
+        )
+        t_gr_db = 10.0 * math.log10(float(t["growl_ratio"]) + 1e-6)
+        c_gr_db = 10.0 * math.log10(float(c["growl_ratio"]) + 1e-6)
+        loss_ratio = max(0.0, abs(c_gr_db - t_gr_db) - 8.0) / 20.0
+
+        # Forgiving tail hinge: ignores ~0.25 natural reverb/release decay, penalizes sustains
+        tail_diff = max(0.0, float(c["tail_ratio"]) - float(t["tail_ratio"]))
+        loss_tail = 0.04 * tail_diff + 0.30 * max(0.0, tail_diff - 0.25)
+
         total = (
-            1.0 * loss_mel
-            + 0.45 * loss_sc
-            + 0.45 * loss_bands
-            + 0.35 * loss_env
-            + self._target_growl_gate * growl_loss
+            0.40 * loss_sub
+            + gw * loss_growl
+            + 0.25 * loss_env
+            + 0.15 * loss_ratio
+            + loss_tail
         )
         return float(total) if math.isfinite(total) else _INVALID_NON_FINITE_LOSS
 
@@ -614,6 +745,135 @@ def _is_better_candidate(
     return cand_loss < best_loss
 
 
+@dataclass
+class _CandidateState:
+    preset_path: Path | None
+    variant: str
+    params: dict[str, float]
+    extra_params: dict[str, float]
+    loss: float
+    phase1_loss: float
+    valid: bool
+    audio: np.ndarray
+    sigma: float = 0.18
+    retrieval_rank: int | None = None
+
+
+def _run_es_polish(
+    *,
+    host: SerumHost,
+    config: SynthConfig,
+    scorer: MultiResolutionSpectralDistance,
+    rng: np.random.Generator,
+    best_params: dict[str, float],
+    best_extra_params: dict[str, float],
+    best_loss: float,
+    best_audio: np.ndarray,
+    n_steps: int,
+    min_rms: float,
+    midi_note: int | None,
+    note_duration_sec: float,
+    include_extra_controls: bool,
+    sigma: float = 0.18,
+    pbar: Any | None = None,
+    total_accepted_offset: int = 0,
+    total_steps_offset: int = 0,
+) -> tuple[dict[str, float], dict[str, float], float, np.ndarray, int, int, float]:
+    """Run strictly monotone `(1+1)-ES` + coordinate polish on the host's loaded preset."""
+    schema_active_specs = _get_active_continuous_specs(host, config, best_params)
+    extra_specs, live_extra_defaults = (
+        _get_active_extra_specs(host) if include_extra_controls else ([], {})
+    )
+    extra_spec_by_name = {s.name: s for s in extra_specs}
+    merged_extra = dict(live_extra_defaults)
+    for k, v in best_extra_params.items():
+        if k in extra_spec_by_name:
+            merged_extra[k] = float(v)
+    best_extra_params = merged_extra
+
+    schema_param_names = {s.name for s in config.parameters}
+    active_specs = schema_active_specs + extra_specs
+
+    cur_params = dict(best_params)
+    cur_extra = dict(best_extra_params)
+    cur_loss = float(best_loss)
+    cur_audio = best_audio
+    accepted = 0
+    steps_run = 0
+
+    if n_steps <= 0 or not active_specs:
+        return cur_params, cur_extra, cur_loss, cur_audio, 0, 0, sigma
+
+    n_active = len(active_specs)
+    for step_idx in range(n_steps):
+        steps_run += 1
+        trial_params = dict(cur_params)
+        trial_extra = dict(cur_extra)
+
+        # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks / macros
+        if (step_idx + 1) % 3 == 0:
+            k = 1 if n_active == 1 else int(rng.choice((1, 1, 2)))
+        else:
+            frac = float(rng.uniform(0.25, 0.45))
+            k = max(1, min(n_active, int(round(frac * n_active))))
+
+        chosen_indices = rng.choice(n_active, size=k, replace=False)
+        for idx in chosen_indices:
+            spec = active_specs[int(idx)]
+            lo, hi = spec.value_range
+            span = hi - lo
+            if spec.name in schema_param_names:
+                cur_val = float(np.clip(cur_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+            else:
+                cur_val = float(np.clip(cur_extra.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+            delta = float(rng.normal(0.0, sigma * span))
+            new_val = float(np.clip(cur_val + delta, lo, hi))
+            if abs(new_val - cur_val) < 1e-9 and abs(delta) >= 1e-9:
+                new_val = float(np.clip(cur_val - delta, lo, hi))
+            if spec.name in schema_param_names:
+                trial_params[spec.name] = new_val
+            else:
+                trial_extra[spec.name] = new_val
+
+        host.set_schema_params(config, trial_params)
+        for ex_name, ex_val in trial_extra.items():
+            host.set_param(extra_spec_by_name[ex_name], ex_val)
+
+        trial_loss, trial_valid, trial_audio, trial_rms = _evaluate_current_state(
+            host=host,
+            config=config,
+            scorer=scorer,
+            min_rms=min_rms,
+            midi_note=midi_note,
+            note_duration_sec=note_duration_sec,
+        )
+
+        if trial_valid and trial_rms >= min_rms and trial_loss < cur_loss:
+            cur_params = trial_params
+            cur_extra = trial_extra
+            cur_loss = trial_loss
+            cur_audio = trial_audio
+            accepted += 1
+            sigma = min(0.30, sigma * 1.15)
+        else:
+            sigma = max(0.015, sigma * 0.93)
+
+        if pbar is not None:
+            pbar.update(1)
+            pbar.set_postfix(
+                loss=f"{cur_loss:.4f}",
+                acc=f"{total_accepted_offset + accepted}/{total_steps_offset + steps_run}",
+                sigma=f"{sigma:.3f}",
+            )
+
+    # Restore host state to the best accepted parameters for this finalist
+    host.set_schema_params(config, cur_params)
+    for ex_name, ex_val in cur_extra.items():
+        host.set_param(extra_spec_by_name[ex_name], ex_val)
+
+    return cur_params, cur_extra, cur_loss, cur_audio, accepted, steps_run, sigma
+
+
 def refine_preset_audio(
     host: SerumHost,
     config: SynthConfig,
@@ -642,14 +902,15 @@ def refine_preset_audio(
             evaluated in Phase 1 (both pure and optional neural-blended).
         neural_params: Optional neural predicted parameters for Phase 1 blending.
         blend: Neural blend weight in `[0.0, 1.0]` for Phase 1 multi-start.
-        steps: Number of Phase 2 render/refinement iterations.
+        steps: Total Phase 1b + Phase 2 render/refinement iterations.
         min_rms: Minimum raw RMS required to accept a rendered candidate.
         seed: Random seed for reproducible `(1+1)-ES` / coordinate perturbations.
-        show_progress: Whether to display a `tqdm` progress bar during Phase 2.
+        show_progress: Whether to display a `tqdm` progress bar during polishing.
 
     Returns:
         `RefinementResult` containing the best preset path, optimized schema
-        parameters, loss trajectory stats, and peak-normalized 2.0s preview audio.
+        parameters, loss trajectory stats, Phase 1/1b leaderboard, runner-up
+        audio clips, and peak-normalized 2.0s preview audio.
     """
     scorer = MultiResolutionSpectralDistance(
         target_audio=target_audio,
@@ -669,19 +930,13 @@ def refine_preset_audio(
     rng = np.random.default_rng(int(seed))
     blend_alpha = float(np.clip(blend, 0.0, 1.0))
 
-    best_preset_path: Path | None = None
-    best_params: dict[str, float] = {}
-    best_loss: float = float("inf")
-    best_valid: bool = False
-    best_audio: np.ndarray = np.zeros(config.audio_contract.num_samples, dtype=np.float32)
-
     # ------------------------------------------------------------------
-    # Phase 1: Multi-Start Tournament
+    # Phase 1: Multi-Start Screening (keep best state per distinct preset)
     # ------------------------------------------------------------------
-    evaluated_any = False
+    phase1_candidates: list[_CandidateState] = []
     if candidate_presets:
         seen_paths: set[str] = set()
-        for raw_path in candidate_presets:
+        for ret_idx, raw_path in enumerate(candidate_presets, start=1):
             preset_path = Path(raw_path)
             path_key = str(preset_path)
             if path_key in seen_paths:
@@ -711,15 +966,17 @@ def refine_preset_audio(
                 midi_note=render_midi_note,
                 note_duration_sec=matched_note_dur,
             )
-            if not evaluated_any or _is_better_candidate(
-                pure_valid, pure_loss, best_valid, best_loss
-            ):
-                best_preset_path = preset_path
-                best_params = dict(base_params)
-                best_loss = pure_loss
-                best_valid = pure_valid
-                best_audio = pure_audio
-                evaluated_any = True
+            cand_state = _CandidateState(
+                preset_path=preset_path,
+                variant="pure",
+                params=dict(base_params),
+                extra_params={},
+                loss=float(pure_loss),
+                phase1_loss=float(pure_loss),
+                valid=bool(pure_valid),
+                audio=pure_audio,
+                retrieval_rank=ret_idx,
+            )
 
             # Evaluate neural-blended variant if requested
             if neural_params and blend_alpha > 0.0:
@@ -733,14 +990,24 @@ def refine_preset_audio(
                     midi_note=render_midi_note,
                     note_duration_sec=matched_note_dur,
                 )
-                if _is_better_candidate(blend_valid, blend_loss, best_valid, best_loss):
-                    best_preset_path = preset_path
-                    best_params = dict(blended_params)
-                    best_loss = blend_loss
-                    best_valid = blend_valid
-                    best_audio = blend_audio
+                if _is_better_candidate(
+                    blend_valid, blend_loss, cand_state.valid, cand_state.loss
+                ):
+                    cand_state = _CandidateState(
+                        preset_path=preset_path,
+                        variant="blended",
+                        params=dict(blended_params),
+                        extra_params={},
+                        loss=float(blend_loss),
+                        phase1_loss=float(blend_loss),
+                        valid=bool(blend_valid),
+                        audio=blend_audio,
+                        retrieval_rank=ret_idx,
+                    )
 
-    if not evaluated_any:
+            phase1_candidates.append(cand_state)
+
+    if not phase1_candidates:
         current_params = {
             k: float(v) for k, v in host.get_schema_params(config).items()
         }
@@ -764,132 +1031,184 @@ def refine_preset_audio(
             midi_note=render_midi_note,
             note_duration_sec=matched_note_dur,
         )
-        best_preset_path = None
-        best_params = dict(start_params)
-        best_loss = start_loss
-        best_valid = start_valid
-        best_audio = start_audio
+        phase1_candidates.append(
+            _CandidateState(
+                preset_path=None,
+                variant="initial",
+                params=dict(start_params),
+                extra_params={},
+                loss=float(start_loss),
+                phase1_loss=float(start_loss),
+                valid=bool(start_valid),
+                audio=start_audio,
+            )
+        )
 
-    initial_loss = float(best_loss)
-
-    # ------------------------------------------------------------------
-    # Phase 2: Adaptive (1+1)-ES + Targeted Coordinate Moves
-    # (Schema continuous knobs + Serum 2 Macros / Filter 2 / FX Main)
-    # ------------------------------------------------------------------
-    if best_preset_path is not None:
-        host.load_preset(best_preset_path)
-    host.set_schema_params(config, best_params)
-
-    schema_active_specs = _get_active_continuous_specs(host, config, best_params)
-    extra_specs, best_extra_params = (
-        _get_active_extra_specs(host) if include_extra_controls else ([], {})
-    )
-    extra_spec_by_name = {s.name: s for s in extra_specs}
-    schema_param_names = {s.name for s in config.parameters}
-    active_specs = schema_active_specs + extra_specs
+    phase1_candidates.sort(key=lambda c: (not c.valid, c.loss))
+    initial_loss = float(phase1_candidates[0].loss)
 
     total_steps = max(0, int(steps))
     steps_run = 0
     accepted_steps = 0
-    sigma = 0.18
 
-    if total_steps > 0 and active_specs:
-        iterator: Any
-        pbar: Any = None
-        if show_progress and tqdm is not None:
-            pbar = tqdm(
-                range(total_steps),
-                desc="Refining Serum preset",
-                unit="step",
-                leave=False,
-            )
-            iterator = pbar
+    pbar: Any = None
+    if total_steps > 0 and show_progress and tqdm is not None:
+        pbar = tqdm(
+            total=total_steps,
+            desc="Refining Serum preset",
+            unit="step",
+            leave=False,
+        )
+
+    try:
+        # ------------------------------------------------------------------
+        # Phase 1b: Top-3 Finalist Mini-Polish Tournament (when steps >= 30)
+        # ------------------------------------------------------------------
+        valid_pool = [c for c in phase1_candidates if c.valid and c.preset_path is not None]
+        if total_steps >= 30 and len(valid_pool) >= 2:
+            n_finalists = min(3, len(valid_pool))
+            mini_steps = max(8, min(12, total_steps // (n_finalists + 3)))
+            finalists = valid_pool[:n_finalists]
+
+            for finalist in finalists:
+                assert finalist.preset_path is not None
+                host.load_preset(finalist.preset_path)
+                host.set_schema_params(config, finalist.params)
+                (
+                    f_params,
+                    f_extra,
+                    f_loss,
+                    f_audio,
+                    f_acc,
+                    f_steps,
+                    f_sigma,
+                ) = _run_es_polish(
+                    host=host,
+                    config=config,
+                    scorer=scorer,
+                    rng=rng,
+                    best_params=finalist.params,
+                    best_extra_params=finalist.extra_params,
+                    best_loss=finalist.loss,
+                    best_audio=finalist.audio,
+                    n_steps=mini_steps,
+                    min_rms=min_rms,
+                    midi_note=render_midi_note,
+                    note_duration_sec=matched_note_dur,
+                    include_extra_controls=include_extra_controls,
+                    sigma=finalist.sigma,
+                    pbar=pbar,
+                    total_accepted_offset=accepted_steps,
+                    total_steps_offset=steps_run,
+                )
+                finalist.params = f_params
+                finalist.extra_params = f_extra
+                finalist.loss = f_loss
+                finalist.audio = f_audio
+                finalist.sigma = f_sigma
+                accepted_steps += f_acc
+                steps_run += f_steps
+
+            # Re-rank polished finalists strictly by post-warmup loss
+            finalists.sort(key=lambda c: (not c.valid, c.loss))
+            winner = finalists[0]
+            remaining_pool = finalists[1:] + [
+                c for c in phase1_candidates if c not in finalists
+            ]
         else:
-            iterator = range(total_steps)
+            winner = phase1_candidates[0]
+            remaining_pool = phase1_candidates[1:]
 
-        n_active = len(active_specs)
-        for step_idx in iterator:
-            steps_run += 1
-            trial_params = dict(best_params)
-            trial_extra = dict(best_extra_params)
+        # ------------------------------------------------------------------
+        # Phase 2: Deep Polish on the Winning Finalist
+        # ------------------------------------------------------------------
+        if winner.preset_path is not None:
+            host.load_preset(winner.preset_path)
+        host.set_schema_params(config, winner.params)
+        if include_extra_controls and winner.extra_params:
+            extra_specs_w, _ = _get_active_extra_specs(host)
+            ex_by_name_w = {s.name: s for s in extra_specs_w}
+            for ex_name, ex_val in winner.extra_params.items():
+                if ex_name in ex_by_name_w:
+                    host.set_param(ex_by_name_w[ex_name], ex_val)
 
-            # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks / macros
-            if (step_idx + 1) % 3 == 0:
-                k = 1 if n_active == 1 else int(rng.choice((1, 1, 2)))
-            else:
-                frac = float(rng.uniform(0.25, 0.45))
-                k = max(1, min(n_active, int(round(frac * n_active))))
-
-            chosen_indices = rng.choice(n_active, size=k, replace=False)
-            for idx in chosen_indices:
-                spec = active_specs[int(idx)]
-                lo, hi = spec.value_range
-                span = hi - lo
-                if spec.name in schema_param_names:
-                    cur_val = float(np.clip(best_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
-                else:
-                    cur_val = float(np.clip(best_extra_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
-                delta = float(rng.normal(0.0, sigma * span))
-                new_val = float(np.clip(cur_val + delta, lo, hi))
-                if abs(new_val - cur_val) < 1e-9 and abs(delta) >= 1e-9:
-                    new_val = float(np.clip(cur_val - delta, lo, hi))
-                if spec.name in schema_param_names:
-                    trial_params[spec.name] = new_val
-                else:
-                    trial_extra[spec.name] = new_val
-
-            host.set_schema_params(config, trial_params)
-            for ex_name, ex_val in trial_extra.items():
-                host.set_param(extra_spec_by_name[ex_name], ex_val)
-
-            trial_loss, trial_valid, trial_audio, trial_rms = _evaluate_current_state(
+        remaining_steps = max(0, total_steps - steps_run)
+        if remaining_steps > 0:
+            (
+                w_params,
+                w_extra,
+                w_loss,
+                w_audio,
+                w_acc,
+                w_steps,
+                w_sigma,
+            ) = _run_es_polish(
                 host=host,
                 config=config,
                 scorer=scorer,
+                rng=rng,
+                best_params=winner.params,
+                best_extra_params=winner.extra_params,
+                best_loss=winner.loss,
+                best_audio=winner.audio,
+                n_steps=remaining_steps,
                 min_rms=min_rms,
                 midi_note=render_midi_note,
                 note_duration_sec=matched_note_dur,
+                include_extra_controls=include_extra_controls,
+                sigma=winner.sigma,
+                pbar=pbar,
+                total_accepted_offset=accepted_steps,
+                total_steps_offset=steps_run,
             )
-
-            if trial_valid and trial_rms >= min_rms and trial_loss < best_loss:
-                best_params = trial_params
-                best_extra_params = trial_extra
-                best_loss = trial_loss
-                best_valid = True
-                best_audio = trial_audio
-                accepted_steps += 1
-                sigma = min(0.30, sigma * 1.15)
-            else:
-                sigma = max(0.015, sigma * 0.93)
-
-            if pbar is not None:
-                pbar.set_postfix(
-                    loss=f"{best_loss:.4f}",
-                    acc=f"{accepted_steps}/{steps_run}",
-                    sigma=f"{sigma:.3f}",
-                )
-
+            winner.params = w_params
+            winner.extra_params = w_extra
+            winner.loss = w_loss
+            winner.audio = w_audio
+            winner.sigma = w_sigma
+            accepted_steps += w_acc
+            steps_run += w_steps
+        elif include_extra_controls and not winner.extra_params:
+            _, winner.extra_params = _get_active_extra_specs(host)
+    finally:
         if pbar is not None:
             pbar.close()
 
-        # Restore host state to the best accepted schema + extra parameters
-        host.set_schema_params(config, best_params)
-        for ex_name, ex_val in best_extra_params.items():
-            host.set_param(extra_spec_by_name[ex_name], ex_val)
-
-    final_loss = float(best_loss)
+    final_loss = float(winner.loss)
     improvement_pct = 100.0 * (initial_loss - final_loss) / max(initial_loss, 1e-8)
 
+    ranked_all = [winner] + remaining_pool
+    phase1_rankings: list[dict[str, Any]] = []
+    for c in ranked_all[:6]:
+        if c.preset_path is None:
+            continue
+        entry: dict[str, Any] = {
+            "preset_path": str(c.preset_path),
+            "retrieval_rank": c.retrieval_rank,
+            "variant": c.variant,
+            "phase1_loss": round(float(c.phase1_loss), 6),
+            "final_loss": round(float(c.loss), 6),
+        }
+        phase1_rankings.append(entry)
+
+    runner_up_audios: list[tuple[Path, float, np.ndarray]] = [
+        (c.preset_path, float(c.loss), c.audio)
+        for c in remaining_pool
+        if c.preset_path is not None and c.valid and c.audio.size > 0
+    ][:2]
+
     return RefinementResult(
-        best_params=best_params,
-        best_preset_path=best_preset_path,
+        best_params=winner.params,
+        best_preset_path=winner.preset_path,
         initial_loss=initial_loss,
         final_loss=final_loss,
         improvement_pct=float(improvement_pct),
         steps_run=steps_run,
         accepted_steps=accepted_steps,
-        best_audio=best_audio,
-        extra_params=best_extra_params,
+        best_audio=winner.audio,
+        extra_params=winner.extra_params,
         render_midi_note=render_midi_note,
         render_note_duration_sec=matched_note_dur,
+        phase1_rankings=phase1_rankings,
+        runner_up_audios=runner_up_audios,
     )
