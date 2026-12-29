@@ -1515,6 +1515,87 @@ def test_multipitch_preset_index_dedup_and_real_quota(tmp_path: Path) -> None:
     assert all(not m.is_hybrid for m in matches_real)
 
 
+def test_benchmark_retrieval_pipeline_and_demucs_sim(tmp_path: Path) -> None:
+    """Verify benchmark_retrieval Demucs simulator, GrowlMFCCEmbedder, and cache evaluation."""
+    from src.synth.benchmark_retrieval import (
+        classify_preset_family,
+        run_benchmark,
+        simulate_demucs_bass_full,
+    )
+
+    assert classify_preset_family(Path("Presets/Avant/DUBSTEP/BS - Formant Growl.SerumPreset")) == "dubstep_growl"
+    assert classify_preset_family(Path("Presets/Factory/Hoover/HV - Whomever.SerumPreset")) == "distractor_nonbass"
+    assert classify_preset_family(Path("Presets/Factory/Bass/Reese/BA - Reese.SerumPreset")) == "reese"
+
+    sr = 44100
+    t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+    f_g1 = 51.91
+    f_c2 = 65.41
+
+    # Build a synthetic 6-preset cached bank across 3 families (2 per family)
+    specs = [
+        ("BS - Growl 1.SerumPreset", "dubstep_growl", 900.0, 0.35),
+        ("BS - Growl 2.SerumPreset", "dubstep_growl", 960.0, 0.35),
+        ("BA - Reese 1.SerumPreset", "reese", 420.0, 0.25),
+        ("BA - Reese 2.SerumPreset", "reese", 450.0, 0.25),
+        ("HV - Whomever.SerumPreset", "distractor_nonbass", 3200.0, 0.55),
+        ("LD - Lead.SerumPreset", "distractor_nonbass", 3500.0, 0.55),
+    ]
+    m0_list, m1_list, paths, fams = [], [], [], []
+    for name, fam, ff, amp in specs:
+        w0 = (0.7 * np.sin(2.0 * np.pi * f_g1 * t) + amp * np.sin(2.0 * np.pi * ff * t)).astype(np.float32)
+        w1 = (0.7 * np.sin(2.0 * np.pi * f_c2 * t) + amp * np.sin(2.0 * np.pi * ff * t)).astype(np.float32)
+        w0 = w0 / max(float(np.max(np.abs(w0))), 1e-7) * 0.99
+        w1 = w1 / max(float(np.max(np.abs(w1))), 1e-7) * 0.99
+        m0_list.append(np.clip(np.round(w0 * 32767.0), -32768, 32767).astype(np.int16))
+        m1_list.append(np.clip(np.round(w1 * 32767.0), -32768, 32767).astype(np.int16))
+        paths.append(str(tmp_path / name))
+        fams.append(fam)
+
+    # Create Demucs-degraded queries for the first 2 growl presets
+    dmc0 = simulate_demucs_bass_full(m0_list[0].astype(np.float32) / 32767.0, sr=sr, seed=1)
+    dmc1 = simulate_demucs_bass_full(m0_list[2].astype(np.float32) / 32767.0, sr=sr, seed=2)
+    assert dmc0.shape == (2 * sr,)
+    assert np.all(np.isfinite(dmc0))
+
+    cache_path = tmp_path / "bank.npz"
+    meta = {
+        "sample_rate": sr,
+        "midi_notes": [32, 36],
+        "preset_paths": paths,
+        "families": fams,
+    }
+    np.savez_compressed(
+        cache_path,
+        bank_m0_pcm=np.stack(m0_list, axis=0),
+        bank_m1_pcm=np.stack(m1_list, axis=0),
+        mut_indices=np.array([0, 2], dtype=np.int32),
+        mut_pcm=np.stack([m0_list[0], m0_list[2]], axis=0),
+        dmc_indices=np.array([0, 2], dtype=np.int32),
+        dmc_pcm=np.stack(
+            [
+                np.clip(np.round(dmc0 * 32767.0), -32768, 32767).astype(np.int16),
+                np.clip(np.round(dmc1 * 32767.0), -32768, 32767).astype(np.int16),
+            ],
+            axis=0,
+        ),
+        meta_json=np.array(json.dumps(meta), dtype=np.str_),
+    )
+
+    compare_dir = tmp_path / "compare"
+    cards = run_benchmark(
+        cache_path=cache_path,
+        encoders_list=["acoustic_v2", "growl_mfcc"],
+        compare_dir=compare_dir,
+    )
+    assert len(cards) == 2
+    assert (compare_dir / "results.json").exists()
+    for card in cards:
+        assert card.family_top1 == pytest.approx(100.0)
+        assert card.mutated_top1 == pytest.approx(100.0)
+
+
+
 
 
 
