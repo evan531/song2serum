@@ -44,8 +44,8 @@ _INVALID_NON_FINITE_LOSS = 1e6
 _INVALID_SILENT_LOSS = 1e5
 
 
-# Additional pro Serum 2 sound-shaping controls (Macros, Filter 2, FX Rack)
-# tuned during closed-loop Serum-in-the-Loop refinement when exposed by Serum2.vst3.
+# Additional pro Serum 2 sound-shaping controls (Macros 1-8, Warp/Var, Filter 1 Var/XY,
+# Filter 2, LFO Phase/Rate, FX Main 1-8) tuned during closed-loop refinement when exposed by Serum2.vst3.
 _FILTER2_ON_SPEC = ParamSpec(
     name="filter_2_on",
     vst_param_name="filter_2_on",
@@ -58,10 +58,23 @@ EXTRA_REFINEMENT_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec(name="macro_2", vst_param_name="macro_2", vst_index=441, type="continuous"),
     ParamSpec(name="macro_3", vst_param_name="macro_3", vst_index=442, type="continuous"),
     ParamSpec(name="macro_4", vst_param_name="macro_4", vst_index=443, type="continuous"),
+    ParamSpec(name="macro_5", vst_param_name="macro_5", vst_index=444, type="continuous"),
+    ParamSpec(name="macro_6", vst_param_name="macro_6", vst_index=445, type="continuous"),
+    ParamSpec(name="macro_7", vst_param_name="macro_7", vst_index=446, type="continuous"),
+    ParamSpec(name="macro_8", vst_param_name="macro_8", vst_index=447, type="continuous"),
+    ParamSpec(name="osc_a_warp_var", vst_param_name="a_warp_var", vst_index=54, type="continuous"),
+    ParamSpec(name="osc_a_warp_2", vst_param_name="a_warp_2", vst_index=56, type="continuous"),
+    ParamSpec(name="osc_b_warp", vst_param_name="b_warp", vst_index=108, type="continuous", gated_by="osc_b_enable"),
+    ParamSpec(name="filter_1_var", vst_param_name="filter_1_var", vst_index=208, type="continuous", gated_by="filter_enable"),
+    ParamSpec(name="filter_1_x", vst_param_name="filter_1_x", vst_index=211, type="continuous", gated_by="filter_enable"),
+    ParamSpec(name="filter_1_y", vst_param_name="filter_1_y", vst_index=212, type="continuous", gated_by="filter_enable"),
     ParamSpec(name="filter_2_cutoff", vst_param_name="filter_2_freq_hz", vst_index=216, type="continuous", gated_by="filter_2_on"),
     ParamSpec(name="filter_2_resonance", vst_param_name="filter_2_res", vst_index=217, type="continuous", gated_by="filter_2_on"),
     ParamSpec(name="filter_2_drive", vst_param_name="filter_2_drive", vst_index=218, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="filter_2_var", vst_param_name="filter_2_var", vst_index=219, type="continuous", gated_by="filter_2_on"),
     ParamSpec(name="filter_2_mix", vst_param_name="filter_2_wet", vst_index=220, type="continuous", gated_by="filter_2_on"),
+    ParamSpec(name="lfo_1_phase", vst_param_name="lfo_1_phase", vst_index=266, type="continuous"),
+    ParamSpec(name="lfo_2_rate", vst_param_name="lfo_2_rate", vst_index=267, type="continuous"),
     ParamSpec(name="fx_main_param_1", vst_param_name="fx_main_param_1", vst_index=471, type="continuous"),
     ParamSpec(name="fx_main_param_2", vst_param_name="fx_main_param_2", vst_index=472, type="continuous"),
     ParamSpec(name="fx_main_param_3", vst_param_name="fx_main_param_3", vst_index=473, type="continuous"),
@@ -70,6 +83,19 @@ EXTRA_REFINEMENT_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec(name="fx_main_param_6", vst_param_name="fx_main_param_6", vst_index=476, type="continuous"),
     ParamSpec(name="fx_main_param_7", vst_param_name="fx_main_param_7", vst_index=477, type="continuous"),
     ParamSpec(name="fx_main_param_8", vst_param_name="fx_main_param_8", vst_index=478, type="continuous"),
+)
+
+# Discrete timbre switches explored via strictly monotone coordinate hops during Phase 2:
+# Osc B FM octave/semitone ratios and Filter 2 type (plus schema `filter_type` & `osc_a_warp_mode`).
+EXTRA_DISCRETE_REFINEMENT_SPECS: tuple[ParamSpec, ...] = (
+    ParamSpec(name="osc_b_octave", vst_param_name="b_octave_oct", vst_index=78, type="categorical", num_classes=9, gated_by="osc_b_enable"),
+    ParamSpec(name="osc_b_semitone", vst_param_name="b_semi_semitones", vst_index=79, type="categorical", num_classes=25, gated_by="osc_b_enable"),
+    ParamSpec(name="filter_2_type", vst_param_name="filter_2_type", vst_index=215, type="categorical", num_classes=10, gated_by="filter_2_on"),
+)
+_SCHEMA_DISCRETE_MOVE_NAMES: frozenset[str] = frozenset({"filter_type", "osc_a_warp_mode"})
+_OSC_B_OCTAVE_VALUES: tuple[float, ...] = (0.25, 0.375, 0.5, 0.625, 0.75, 0.875)
+_OSC_B_SEMITONE_VALUES: tuple[float, ...] = tuple(
+    0.5 + st / 24.0 for st in (-12, -7, -5, 0, 3, 5, 7, 12)
 )
 
 
@@ -90,6 +116,7 @@ class RefinementResult:
     render_note_duration_sec: float | None = None
     phase1_rankings: list[dict[str, Any]] = field(default_factory=list)
     runner_up_audios: list[tuple[Path, float, np.ndarray]] = field(default_factory=list)
+    metric_name: str = "spectral"
 
 
 class MultiResolutionSpectralDistance:
@@ -570,6 +597,100 @@ class MultiResolutionSpectralDistance:
         return float(total) if math.isfinite(total) else _INVALID_NON_FINITE_LOSS
 
 
+class ASTPerceptualSpectralDistance:
+    """Hybrid perceptual distance combining pretrained AST timbre cosine + spectral anchor.
+
+    AST (`MIT/ast-finetuned-audioset-10-10-0.4593`) drives ~75% of candidate selection
+    and optimization in human-aligned perceptual timbre space (95.2% Demucs@1, 100% XP@1),
+    while `MultiResolutionSpectralDistance` anchors pitch/sub, envelope, modulation,
+    and runaway-tail behavior. Supports fast batched scoring (`score_batch`) for Phase 1.
+    """
+
+    def __init__(
+        self,
+        target_audio: np.ndarray,
+        ast_embedder: Any,
+        sample_rate: int = 44100,
+        ast_weight: float = 12.0,
+        spectral_weight: float = 0.35,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self.ast_embedder = ast_embedder
+        self.ast_weight = float(ast_weight)
+        self.spectral_weight = float(spectral_weight)
+        self.spectral = MultiResolutionSpectralDistance(
+            target_audio=target_audio,
+            sample_rate=self.sample_rate,
+        )
+        self.active_end_samples = self.spectral.active_end_samples
+        self.active_duration_sec = self.spectral.active_duration_sec
+        self.score_end_samples = self.spectral.score_end_samples
+        raw = (
+            target_audio.detach().cpu().numpy()
+            if isinstance(target_audio, torch.Tensor)
+            else np.asarray(target_audio)
+        )
+        self._target_ast: np.ndarray = np.asarray(
+            self.ast_embedder.encode([to_mono_float32(raw)], sample_rate=self.sample_rate)[0],
+            dtype=np.float32,
+        )
+        t_norm = float(np.linalg.norm(self._target_ast))
+        if t_norm > 1e-8:
+            self._target_ast = (self._target_ast / t_norm).astype(np.float32)
+
+    def score(self, candidate_audio: np.ndarray) -> float:
+        spec_loss = float(self.spectral.score(candidate_audio))
+        if not math.isfinite(spec_loss) or spec_loss >= _INVALID_SILENT_LOSS:
+            return spec_loss
+        raw = (
+            candidate_audio.detach().cpu().numpy()
+            if isinstance(candidate_audio, torch.Tensor)
+            else np.asarray(candidate_audio)
+        )
+        cand_ast = np.asarray(
+            self.ast_embedder.encode([to_mono_float32(raw)], sample_rate=self.sample_rate)[0],
+            dtype=np.float32,
+        )
+        c_norm = float(np.linalg.norm(cand_ast))
+        if c_norm < 1e-8 or not np.all(np.isfinite(cand_ast)):
+            return _INVALID_NON_FINITE_LOSS
+        cos_sim = float(np.dot(cand_ast / c_norm, self._target_ast))
+        ast_dist = max(0.0, 1.0 - cos_sim)
+        total = self.ast_weight * ast_dist + self.spectral_weight * spec_loss
+        return float(total) if math.isfinite(total) else _INVALID_NON_FINITE_LOSS
+
+    def score_batch(self, candidate_audios: Sequence[np.ndarray]) -> list[float]:
+        """Score a batch of clips using one batched AST pass (3-4x faster for Phase 1)."""
+        if not candidate_audios:
+            return []
+        spec_losses: list[float] = [float(self.spectral.score(a)) for a in candidate_audios]
+        valid_indices = [
+            i
+            for i, sl in enumerate(spec_losses)
+            if math.isfinite(sl) and sl < _INVALID_SILENT_LOSS
+        ]
+        if not valid_indices:
+            return spec_losses
+
+        valid_clips = [to_mono_float32(np.asarray(candidate_audios[i])) for i in valid_indices]
+        embs = np.asarray(
+            self.ast_embedder.encode(valid_clips, sample_rate=self.sample_rate),
+            dtype=np.float32,
+        )
+        out = list(spec_losses)
+        for row_idx, orig_idx in enumerate(valid_indices):
+            vec = embs[row_idx]
+            norm = float(np.linalg.norm(vec))
+            if norm < 1e-8 or not np.all(np.isfinite(vec)):
+                out[orig_idx] = _INVALID_NON_FINITE_LOSS
+                continue
+            cos_sim = float(np.dot(vec / norm, self._target_ast))
+            ast_dist = max(0.0, 1.0 - cos_sim)
+            total = self.ast_weight * ast_dist + self.spectral_weight * spec_losses[orig_idx]
+            out[orig_idx] = float(total) if math.isfinite(total) else _INVALID_NON_FINITE_LOSS
+        return out
+
+
 def _blend_params(
     config: SynthConfig,
     base_params: dict[str, float],
@@ -663,8 +784,11 @@ def _evaluate_current_state(
     return loss, is_valid, norm_audio, rms
 
 
-def _get_active_extra_specs(host: SerumHost) -> tuple[list[ParamSpec], dict[str, float]]:
-    """Return active Serum 2 extra controls (Macros, Filter 2, FX Main) if exposed by live VST3."""
+def _get_active_extra_specs(
+    host: SerumHost,
+    schema_params: dict[str, float] | None = None,
+) -> tuple[list[ParamSpec], dict[str, float]]:
+    """Return active Serum 2 extra continuous controls (Macros, Warp, Filter 1/2, LFO, FX)."""
     if not (
         hasattr(host, "_plugin")
         and host._plugin is not None
@@ -681,19 +805,137 @@ def _get_active_extra_specs(host: SerumHost) -> tuple[list[ParamSpec], dict[str,
     except Exception:
         filter2_active = False
 
-    active_specs: list[ParamSpec] = []
+    def _gate_open(spec: ParamSpec) -> bool:
+        if spec.gated_by is None:
+            return True
+        if spec.gated_by == "filter_2_on":
+            return filter2_active
+        if schema_params is not None and spec.gated_by in schema_params:
+            return float(schema_params[spec.gated_by]) >= 0.5
+        return True
+
+    active_cont: list[ParamSpec] = []
     values: dict[str, float] = {}
     for spec in EXTRA_REFINEMENT_SPECS:
-        if spec.gated_by == "filter_2_on" and not filter2_active:
+        if not _gate_open(spec):
             continue
         if spec.vst_param_name not in live_params:
             continue
         try:
             values[spec.name] = float(host.get_param(spec))
-            active_specs.append(spec)
+            active_cont.append(spec)
         except Exception:
             continue
-    return active_specs, values
+    return active_cont, values
+
+
+def _get_active_extra_discrete_specs(
+    host: SerumHost,
+    schema_params: dict[str, float] | None = None,
+) -> tuple[list[ParamSpec], dict[str, float]]:
+    """Return active Serum 2 extra discrete timbre controls (`osc_b_octave`, `osc_b_semitone`, `filter_2_type`)."""
+    if not (
+        hasattr(host, "_plugin")
+        and host._plugin is not None
+        and hasattr(host._plugin, "parameters")
+        and hasattr(host, "get_param")
+        and hasattr(host, "set_param")
+    ):
+        return [], {}
+
+    live_params = host._plugin.parameters
+    filter2_active = True
+    try:
+        filter2_active = host.get_param(_FILTER2_ON_SPEC) >= 0.5
+    except Exception:
+        filter2_active = False
+
+    active_disc: list[ParamSpec] = []
+    values: dict[str, float] = {}
+    for spec in EXTRA_DISCRETE_REFINEMENT_SPECS:
+        if spec.gated_by == "filter_2_on" and not filter2_active:
+            continue
+        if (
+            spec.gated_by is not None
+            and spec.gated_by != "filter_2_on"
+            and schema_params is not None
+            and spec.gated_by in schema_params
+            and float(schema_params[spec.gated_by]) < 0.5
+        ):
+            continue
+        if spec.vst_param_name not in live_params:
+            continue
+        try:
+            values[spec.name] = float(host.get_param(spec))
+            active_disc.append(spec)
+        except Exception:
+            continue
+    return active_disc, values
+
+
+def _get_active_schema_discrete_specs(
+    host: SerumHost,
+    config: SynthConfig,
+    params: dict[str, float],
+) -> list[ParamSpec]:
+    """Identify schema discrete timbre switches (`filter_type`, `osc_a_warp_mode`) active for Phase 2."""
+    live_plugin_params: Any | None = None
+    if (
+        hasattr(host, "_plugin")
+        and host._plugin is not None
+        and hasattr(host._plugin, "parameters")
+    ):
+        live_plugin_params = host._plugin.parameters
+
+    active: list[ParamSpec] = []
+    for spec in config.categorical_params:
+        if spec.name not in _SCHEMA_DISCRETE_MOVE_NAMES:
+            continue
+        if spec.gated_by is not None and float(params.get(spec.gated_by, 1.0)) < 0.5:
+            continue
+        if live_plugin_params is not None:
+            if hasattr(host, "resolve_param"):
+                try:
+                    info = host.resolve_param(spec)
+                except (KeyError, IndexError):
+                    continue
+                if info.name not in live_plugin_params:
+                    continue
+            elif (
+                spec.vst_param_name not in live_plugin_params
+                and spec.name not in live_plugin_params
+            ):
+                continue
+        active.append(spec)
+    return active
+
+
+def _propose_discrete_move(
+    spec: ParamSpec,
+    cur_val: float,
+    rng: np.random.Generator,
+    is_live_vst: bool,
+) -> float:
+    """Propose a musical/distinct discrete timbre switch value for `spec`."""
+    if spec.name == "osc_b_octave":
+        choices = [v for v in _OSC_B_OCTAVE_VALUES if abs(v - cur_val) > 0.02]
+        return float(rng.choice(choices or _OSC_B_OCTAVE_VALUES))
+    if spec.name == "osc_b_semitone":
+        choices = [v for v in _OSC_B_SEMITONE_VALUES if abs(v - cur_val) > 0.015]
+        return float(rng.choice(choices or _OSC_B_SEMITONE_VALUES))
+    if spec.name in ("filter_type", "filter_2_type") and is_live_vst:
+        # Serum 2 exposes ~100 filter types (Lowpass, Comb, Formant, Phaser, Flanges, Reverb)
+        # mapped smoothly over [0, 1]; sample across the full bank cleanly.
+        for _ in range(4):
+            cand = float(rng.integers(0, 48)) / 47.0
+            if abs(cand - cur_val) > 0.015:
+                return cand
+        return float(rng.uniform(0.0, 1.0))
+
+    n_cls = max(int(spec.num_classes or 2), 2)
+    grid = [i / float(n_cls - 1) for i in range(n_cls)]
+    choices = [v for v in grid if abs(v - cur_val) > 1e-3]
+    return float(rng.choice(choices or grid))
 
 
 def _get_active_continuous_specs(
@@ -763,7 +1005,7 @@ def _run_es_polish(
     *,
     host: SerumHost,
     config: SynthConfig,
-    scorer: MultiResolutionSpectralDistance,
+    scorer: Any,
     rng: np.random.Generator,
     best_params: dict[str, float],
     best_extra_params: dict[str, float],
@@ -774,17 +1016,32 @@ def _run_es_polish(
     midi_note: int | None,
     note_duration_sec: float,
     include_extra_controls: bool,
+    enable_discrete_moves: bool = True,
     sigma: float = 0.18,
     pbar: Any | None = None,
     total_accepted_offset: int = 0,
     total_steps_offset: int = 0,
 ) -> tuple[dict[str, float], dict[str, float], float, np.ndarray, int, int, float]:
-    """Run strictly monotone `(1+1)-ES` + coordinate polish on the host's loaded preset."""
+    """Run strictly monotone `(1+1)-ES` + coordinate + discrete timbre-switch polish."""
     schema_active_specs = _get_active_continuous_specs(host, config, best_params)
-    extra_specs, live_extra_defaults = (
-        _get_active_extra_specs(host) if include_extra_controls else ([], {})
+    schema_discrete_specs = (
+        _get_active_schema_discrete_specs(host, config, best_params)
+        if enable_discrete_moves
+        else []
     )
-    extra_spec_by_name = {s.name: s for s in extra_specs}
+    extra_cont_specs, live_cont_defaults = (
+        _get_active_extra_specs(host, schema_params=best_params)
+        if include_extra_controls
+        else ([], {})
+    )
+    extra_disc_specs, live_disc_defaults = (
+        _get_active_extra_discrete_specs(host, schema_params=best_params)
+        if (include_extra_controls and enable_discrete_moves)
+        else ([], {})
+    )
+    live_extra_defaults = {**live_cont_defaults, **live_disc_defaults}
+    all_extra_specs = extra_cont_specs + extra_disc_specs
+    extra_spec_by_name = {s.name: s for s in all_extra_specs}
     merged_extra = dict(live_extra_defaults)
     for k, v in best_extra_params.items():
         if k in extra_spec_by_name:
@@ -792,7 +1049,13 @@ def _run_es_polish(
     best_extra_params = merged_extra
 
     schema_param_names = {s.name for s in config.parameters}
-    active_specs = schema_active_specs + extra_specs
+    active_specs = schema_active_specs + extra_cont_specs
+    active_discrete_specs = schema_discrete_specs + extra_disc_specs
+    is_live_vst = bool(
+        hasattr(host, "_plugin")
+        and host._plugin is not None
+        and hasattr(host._plugin, "parameters")
+    )
 
     cur_params = dict(best_params)
     cur_extra = dict(best_extra_params)
@@ -801,7 +1064,7 @@ def _run_es_polish(
     accepted = 0
     steps_run = 0
 
-    if n_steps <= 0 or not active_specs:
+    if n_steps <= 0 or (not active_specs and not active_discrete_specs):
         return cur_params, cur_extra, cur_loss, cur_audio, 0, 0, sigma
 
     n_active = len(active_specs)
@@ -810,30 +1073,62 @@ def _run_es_polish(
         trial_params = dict(cur_params)
         trial_extra = dict(cur_extra)
 
-        # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks / macros
-        if (step_idx + 1) % 3 == 0:
-            k = 1 if n_active == 1 else int(rng.choice((1, 1, 2)))
+        # Every 4th step: explore a discrete timbre switch (Filter Type, Warp Mode, FM Osc B Oct/Semi)
+        do_discrete = bool(
+            enable_discrete_moves
+            and active_discrete_specs
+            and (((step_idx + 1) % 4 == 0) or n_active == 0)
+        )
+        if do_discrete:
+            d_spec = active_discrete_specs[int(rng.integers(0, len(active_discrete_specs)))]
+            if d_spec.name in schema_param_names:
+                cur_d = float(cur_params.get(d_spec.name, 0.0))
+                new_d = _propose_discrete_move(d_spec, cur_d, rng, is_live_vst=is_live_vst)
+                trial_params[d_spec.name] = new_d
+                # Pair warp-mode swap with audible warp depth; pair filter swap with mild cutoff/res nudge
+                if d_spec.name == "osc_a_warp_mode" and float(trial_params.get("osc_a_warp_val", 0.0)) < 0.15:
+                    trial_params["osc_a_warp_val"] = float(rng.uniform(0.20, 0.55))
+                elif d_spec.name == "filter_type":
+                    for fk in ("filter_cutoff", "filter_resonance"):
+                        if fk in trial_params:
+                            trial_params[fk] = float(
+                                np.clip(trial_params[fk] + rng.normal(0.0, 0.10), 0.0, 1.0)
+                            )
+            else:
+                cur_d = float(cur_extra.get(d_spec.name, 0.5))
+                new_d = _propose_discrete_move(d_spec, cur_d, rng, is_live_vst=is_live_vst)
+                trial_extra[d_spec.name] = new_d
+                if d_spec.name == "filter_2_type":
+                    for fk in ("filter_2_cutoff", "filter_2_resonance"):
+                        if fk in trial_extra:
+                            trial_extra[fk] = float(
+                                np.clip(trial_extra[fk] + rng.normal(0.0, 0.10), 0.0, 1.0)
+                            )
         else:
-            frac = float(rng.uniform(0.25, 0.45))
-            k = max(1, min(n_active, int(round(frac * n_active))))
+            # Every 3rd step: targeted 1-2 knob coordinate move for resonant peaks / macros / LFO phase
+            if (step_idx + 1) % 3 == 0:
+                k = 1 if n_active == 1 else int(rng.choice((1, 1, 2)))
+            else:
+                frac = float(rng.uniform(0.20, 0.40))
+                k = max(1, min(n_active, int(round(frac * n_active))))
 
-        chosen_indices = rng.choice(n_active, size=k, replace=False)
-        for idx in chosen_indices:
-            spec = active_specs[int(idx)]
-            lo, hi = spec.value_range
-            span = hi - lo
-            if spec.name in schema_param_names:
-                cur_val = float(np.clip(cur_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
-            else:
-                cur_val = float(np.clip(cur_extra.get(spec.name, 0.5 * (lo + hi)), lo, hi))
-            delta = float(rng.normal(0.0, sigma * span))
-            new_val = float(np.clip(cur_val + delta, lo, hi))
-            if abs(new_val - cur_val) < 1e-9 and abs(delta) >= 1e-9:
-                new_val = float(np.clip(cur_val - delta, lo, hi))
-            if spec.name in schema_param_names:
-                trial_params[spec.name] = new_val
-            else:
-                trial_extra[spec.name] = new_val
+            chosen_indices = rng.choice(n_active, size=k, replace=False)
+            for idx in chosen_indices:
+                spec = active_specs[int(idx)]
+                lo, hi = spec.value_range
+                span = hi - lo
+                if spec.name in schema_param_names:
+                    cur_val = float(np.clip(cur_params.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+                else:
+                    cur_val = float(np.clip(cur_extra.get(spec.name, 0.5 * (lo + hi)), lo, hi))
+                delta = float(rng.normal(0.0, sigma * span))
+                new_val = float(np.clip(cur_val + delta, lo, hi))
+                if abs(new_val - cur_val) < 1e-9 and abs(delta) >= 1e-9:
+                    new_val = float(np.clip(cur_val - delta, lo, hi))
+                if spec.name in schema_param_names:
+                    trial_params[spec.name] = new_val
+                else:
+                    trial_extra[spec.name] = new_val
 
         host.set_schema_params(config, trial_params)
         for ex_name, ex_val in trial_extra.items():
@@ -854,8 +1149,9 @@ def _run_es_polish(
             cur_loss = trial_loss
             cur_audio = trial_audio
             accepted += 1
-            sigma = min(0.30, sigma * 1.15)
-        else:
+            if not do_discrete:
+                sigma = min(0.30, sigma * 1.15)
+        elif not do_discrete:
             sigma = max(0.015, sigma * 0.93)
 
         if pbar is not None:
@@ -889,33 +1185,35 @@ def refine_preset_audio(
     render_midi_note: int | None = None,
     render_note_duration_sec: float | None = None,
     include_extra_controls: bool = True,
+    ast_embedder: Any | None = None,
+    ast_weight: float = 12.0,
+    spectral_weight: float = 0.35,
+    enable_discrete_moves: bool = True,
 ) -> RefinementResult:
-    """Run closed-loop Serum-in-the-Loop spectral refinement against `target_audio`.
+    """Run closed-loop Serum-in-the-Loop perceptual refinement against `target_audio`.
 
-    Args:
-        host: Active `SerumHost` (or compatible mock host in tests).
-        config: Parameter schema and audio contract.
-        target_audio: Target mono float32 waveform (44.1 kHz Dry One-Shot).
-        initial_params: Optional starting schema parameter dict (used when
-            `candidate_presets` is empty/None or no candidate presets load).
-        candidate_presets: Optional sequence of candidate `.SerumPreset` paths
-            evaluated in Phase 1 (both pure and optional neural-blended).
-        neural_params: Optional neural predicted parameters for Phase 1 blending.
-        blend: Neural blend weight in `[0.0, 1.0]` for Phase 1 multi-start.
-        steps: Total Phase 1b + Phase 2 render/refinement iterations.
-        min_rms: Minimum raw RMS required to accept a rendered candidate.
-        seed: Random seed for reproducible `(1+1)-ES` / coordinate perturbations.
-        show_progress: Whether to display a `tqdm` progress bar during polishing.
-
-    Returns:
-        `RefinementResult` containing the best preset path, optimized schema
-        parameters, loss trajectory stats, Phase 1/1b leaderboard, runner-up
-        audio clips, and peak-normalized 2.0s preview audio.
+    When `ast_embedder` is supplied, uses `ASTPerceptualSpectralDistance` (batched
+    in Phase 1 for speed, AST + spectral hybrid in Phase 1b/Phase 2). Otherwise uses
+    pure `MultiResolutionSpectralDistance`.
     """
-    scorer = MultiResolutionSpectralDistance(
-        target_audio=target_audio,
-        sample_rate=config.audio_contract.sample_rate,
-    )
+    scorer: Any
+    metric_name: str
+    if ast_embedder is not None:
+        scorer = ASTPerceptualSpectralDistance(
+            target_audio=target_audio,
+            ast_embedder=ast_embedder,
+            sample_rate=config.audio_contract.sample_rate,
+            ast_weight=ast_weight,
+            spectral_weight=spectral_weight,
+        )
+        metric_name = "ast+spectral"
+    else:
+        scorer = MultiResolutionSpectralDistance(
+            target_audio=target_audio,
+            sample_rate=config.audio_contract.sample_rate,
+        )
+        metric_name = "spectral"
+
     matched_note_dur = (
         float(render_note_duration_sec)
         if render_note_duration_sec is not None
@@ -931,11 +1229,13 @@ def refine_preset_audio(
     blend_alpha = float(np.clip(blend, 0.0, 1.0))
 
     # ------------------------------------------------------------------
-    # Phase 1: Multi-Start Screening (keep best state per distinct preset)
+    # Phase 1: Multi-Start Screening (batched when scorer provides `score_batch`)
     # ------------------------------------------------------------------
     phase1_candidates: list[_CandidateState] = []
     if candidate_presets:
         seen_paths: set[str] = set()
+        # Collect rendered variants per preset so AST can score all Phase 1 renders in ONE batch
+        pending_variants: list[tuple[int, Path, str, dict[str, float], np.ndarray, bool, float]] = []
         for ret_idx, raw_path in enumerate(candidate_presets, start=1):
             preset_path = Path(raw_path)
             path_key = str(preset_path)
@@ -957,55 +1257,78 @@ def refine_preset_audio(
                 k: float(v) for k, v in host.get_schema_params(config).items()
             }
 
-            # Evaluate pure preset
-            pure_loss, pure_valid, pure_audio, _pure_rms = _evaluate_current_state(
-                host=host,
-                config=config,
-                scorer=scorer,
-                min_rms=min_rms,
+            pure_audio, pure_finite, pure_rms = _render_candidate(
+                host,
+                config.audio_contract,
                 midi_note=render_midi_note,
                 note_duration_sec=matched_note_dur,
             )
-            cand_state = _CandidateState(
-                preset_path=preset_path,
-                variant="pure",
-                params=dict(base_params),
-                extra_params={},
-                loss=float(pure_loss),
-                phase1_loss=float(pure_loss),
-                valid=bool(pure_valid),
-                audio=pure_audio,
-                retrieval_rank=ret_idx,
+            pending_variants.append(
+                (ret_idx, preset_path, "pure", dict(base_params), pure_audio, pure_finite, pure_rms)
             )
 
-            # Evaluate neural-blended variant if requested
             if neural_params and blend_alpha > 0.0:
                 blended_params = _blend_params(config, base_params, neural_params, blend_alpha)
                 host.set_schema_params(config, blended_params)
-                blend_loss, blend_valid, blend_audio, _blend_rms = _evaluate_current_state(
-                    host=host,
-                    config=config,
-                    scorer=scorer,
-                    min_rms=min_rms,
+                blend_audio, blend_finite, blend_rms = _render_candidate(
+                    host,
+                    config.audio_contract,
                     midi_note=render_midi_note,
                     note_duration_sec=matched_note_dur,
                 )
-                if _is_better_candidate(
-                    blend_valid, blend_loss, cand_state.valid, cand_state.loss
-                ):
-                    cand_state = _CandidateState(
-                        preset_path=preset_path,
-                        variant="blended",
-                        params=dict(blended_params),
-                        extra_params={},
-                        loss=float(blend_loss),
-                        phase1_loss=float(blend_loss),
-                        valid=bool(blend_valid),
-                        audio=blend_audio,
-                        retrieval_rank=ret_idx,
+                pending_variants.append(
+                    (
+                        ret_idx,
+                        preset_path,
+                        "blended",
+                        dict(blended_params),
+                        blend_audio,
+                        blend_finite,
+                        blend_rms,
                     )
+                )
 
-            phase1_candidates.append(cand_state)
+        if pending_variants:
+            valid_audio_indices = [
+                i
+                for i, item in enumerate(pending_variants)
+                if item[5] and item[6] >= min_rms
+            ]
+            losses: list[float] = [
+                (_INVALID_NON_FINITE_LOSS if not item[5] else _INVALID_SILENT_LOSS)
+                for item in pending_variants
+            ]
+            if valid_audio_indices:
+                valid_audios = [pending_variants[i][4] for i in valid_audio_indices]
+                if hasattr(scorer, "score_batch"):
+                    batch_scores = scorer.score_batch(valid_audios)
+                else:
+                    batch_scores = [float(scorer.score(a)) for a in valid_audios]
+                for idx_v, sc_val in zip(valid_audio_indices, batch_scores):
+                    losses[idx_v] = float(sc_val) if math.isfinite(sc_val) else _INVALID_NON_FINITE_LOSS
+
+            best_per_preset: dict[str, _CandidateState] = {}
+            for item, loss_val in zip(pending_variants, losses):
+                ret_idx, p_path, variant, p_dict, audio, is_finite, rms = item
+                is_valid = bool(
+                    is_finite and rms >= min_rms and math.isfinite(loss_val) and loss_val < _INVALID_SILENT_LOSS
+                )
+                cand = _CandidateState(
+                    preset_path=p_path,
+                    variant=variant,
+                    params=p_dict,
+                    extra_params={},
+                    loss=float(loss_val),
+                    phase1_loss=float(loss_val),
+                    valid=is_valid,
+                    audio=audio,
+                    retrieval_rank=ret_idx,
+                )
+                p_key = str(p_path)
+                prev = best_per_preset.get(p_key)
+                if prev is None or _is_better_candidate(cand.valid, cand.loss, prev.valid, prev.loss):
+                    best_per_preset[p_key] = cand
+            phase1_candidates.extend(best_per_preset.values())
 
     if not phase1_candidates:
         current_params = {
@@ -1096,6 +1419,7 @@ def refine_preset_audio(
                     midi_note=render_midi_note,
                     note_duration_sec=matched_note_dur,
                     include_extra_controls=include_extra_controls,
+                    enable_discrete_moves=enable_discrete_moves,
                     sigma=finalist.sigma,
                     pbar=pbar,
                     total_accepted_offset=accepted_steps,
@@ -1126,8 +1450,13 @@ def refine_preset_audio(
             host.load_preset(winner.preset_path)
         host.set_schema_params(config, winner.params)
         if include_extra_controls and winner.extra_params:
-            extra_specs_w, _ = _get_active_extra_specs(host)
-            ex_by_name_w = {s.name: s for s in extra_specs_w}
+            ex_c, _ = _get_active_extra_specs(host, schema_params=winner.params)
+            ex_d, _ = (
+                _get_active_extra_discrete_specs(host, schema_params=winner.params)
+                if enable_discrete_moves
+                else ([], {})
+            )
+            ex_by_name_w = {s.name: s for s in (ex_c + ex_d)}
             for ex_name, ex_val in winner.extra_params.items():
                 if ex_name in ex_by_name_w:
                     host.set_param(ex_by_name_w[ex_name], ex_val)
@@ -1156,6 +1485,7 @@ def refine_preset_audio(
                 midi_note=render_midi_note,
                 note_duration_sec=matched_note_dur,
                 include_extra_controls=include_extra_controls,
+                enable_discrete_moves=enable_discrete_moves,
                 sigma=winner.sigma,
                 pbar=pbar,
                 total_accepted_offset=accepted_steps,
@@ -1169,7 +1499,13 @@ def refine_preset_audio(
             accepted_steps += w_acc
             steps_run += w_steps
         elif include_extra_controls and not winner.extra_params:
-            _, winner.extra_params = _get_active_extra_specs(host)
+            _, c_vals = _get_active_extra_specs(host, schema_params=winner.params)
+            _, d_vals = (
+                _get_active_extra_discrete_specs(host, schema_params=winner.params)
+                if enable_discrete_moves
+                else ([], {})
+            )
+            winner.extra_params = {**c_vals, **d_vals}
     finally:
         if pbar is not None:
             pbar.close()
@@ -1211,4 +1547,5 @@ def refine_preset_audio(
         render_note_duration_sec=matched_note_dur,
         phase1_rankings=phase1_rankings,
         runner_up_audios=runner_up_audios,
+        metric_name=metric_name,
     )

@@ -29,6 +29,7 @@ import torch
 from src.audio.normalize import peak_normalize
 from src.config import AudioContract, DEFAULT_CONFIG_PATH, EnvSettings, SynthConfig
 from src.model.acoustic_encoder import AcousticAudioEmbedder
+from src.model.ast_encoder import ASTAudioEmbedder, DEFAULT_AST_MODEL_ID
 from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import (
     SerumHost,
@@ -37,7 +38,7 @@ from src.synth.host import (
     load_preset_manifest,
 )
 
-EmbedderType = Literal["synth", "clap", "acoustic"]
+EmbedderType = Literal["synth", "clap", "acoustic", "ast"]
 
 
 def is_hybrid_preset(path: Path | str) -> bool:
@@ -396,7 +397,7 @@ def _index_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
             "elapsed_sec": elapsed,
         }
 
-    if embedder == "clap":
+    if embedder in ("clap", "ast"):
         contract = _contract_from_dict(payload["audio_contract"])
         midi_notes = _parse_midi_notes(
             payload.get("midi_notes"), default_note=contract.target_midi_note
@@ -586,14 +587,17 @@ def build_preset_index(
     embedder: EmbedderType = "synth",
     clap_model_id: str = DEFAULT_CLAP_MODEL_ID,
     clap_embedder: ClapAudioEmbedder | None = None,
+    ast_model_id: str = DEFAULT_AST_MODEL_ID,
+    ast_embedder: ASTAudioEmbedder | None = None,
     extra_presets_dirs: Sequence[Path | str] | None = None,
     preset_manifest: Path | str | None = None,
     midi_notes: Sequence[int] | str | None = None,
+    real_only: bool = False,
 ) -> PresetIndex:
     """Render seed presets through Serum 2, encode them, and save a `PresetIndex`."""
-    if embedder not in ("synth", "clap", "acoustic"):
+    if embedder not in ("synth", "clap", "acoustic", "ast"):
         raise ValueError(
-            f"Unsupported embedder '{embedder}'. Expected 'acoustic', 'clap', or 'synth'."
+            f"Unsupported embedder '{embedder}'. Expected 'ast', 'acoustic', 'clap', or 'synth'."
         )
 
     t_start = time.perf_counter()
@@ -602,6 +606,7 @@ def build_preset_index(
 
     loaded_model: Any | None = None
     active_clap: ClapAudioEmbedder | None = None
+    active_ast: ASTAudioEmbedder | None = None
     active_acoustic: AcousticAudioEmbedder | None = None
 
     if embedder == "synth":
@@ -642,6 +647,12 @@ def build_preset_index(
                 model_id=clap_model_id,
                 device=resolved_device,
             )
+        elif embedder == "ast":
+            active_ast = ast_embedder or ASTAudioEmbedder(
+                model_id=ast_model_id,
+                device=resolved_device,
+                batch_size=max(1, int(encode_batch_size)),
+            )
         else:
             active_acoustic = AcousticAudioEmbedder(
                 sample_rate=cfg.audio_contract.sample_rate,
@@ -653,7 +664,18 @@ def build_preset_index(
     resolved_manifest = Path(preset_manifest) if preset_manifest is not None else None
 
     if resolved_manifest is not None:
-        all_presets = load_preset_manifest(resolved_manifest)
+        if real_only:
+            raw_cat = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+            if isinstance(raw_cat, dict) and raw_cat.get("real_bass_presets"):
+                all_presets = [
+                    Path(p) for p in raw_cat["real_bass_presets"] if Path(p).exists()
+                ]
+            else:
+                all_presets = [
+                    p for p in load_preset_manifest(resolved_manifest) if not is_hybrid_preset(p)
+                ]
+        else:
+            all_presets = load_preset_manifest(resolved_manifest)
         source_desc = str(resolved_manifest)
     else:
         keywords = cfg.preset_filter_keywords if use_keyword_filter else None
@@ -662,6 +684,8 @@ def build_preset_index(
         all_presets = discover_presets(
             search_dirs, keywords=keywords, exclude_keywords=exclude_keywords
         )
+        if real_only:
+            all_presets = [p for p in all_presets if not is_hybrid_preset(p)]
         source_desc = (
             str(resolved_presets_dir)
             if not extra_dirs
@@ -701,14 +725,15 @@ def build_preset_index(
     resolved_vst = Path(vst_path) if vst_path is not None else env.serum_vst_path
     resolved_plugin_name = plugin_name if plugin_name is not None else env.serum_plugin_name
 
-    # Parallel path for CLAP: workers only run SerumHost (returning int16 PCM) and the
-    # main process loads ONE ClapAudioEmbedder and batch-encodes all clips on GPU/CPU.
-    if embedder == "clap" and workers > 1 and host is None and len(presets) >= 2:
+    # Parallel path for CLAP & AST: workers only run SerumHost (returning int16 PCM) and the
+    # main process loads ONE HuggingFace audio encoder and batch-encodes all clips cleanly.
+    if embedder in ("clap", "ast") and workers > 1 and host is None and len(presets) >= 2:
         num_workers = max(1, min(int(workers), len(presets)))
+        enc_label = "AST" if embedder == "ast" else "CLAP"
         print(
             f"Rendering {len(presets)} Serum 2 presets x {len(resolved_midi_notes)} pitch(es) "
             f"{resolved_midi_notes} across {num_workers} parallel workers "
-            f"(CLAP encoding in main process on '{resolved_device}')..."
+            f"({enc_label} encoding in main process on '{resolved_device}')..."
         )
         ctx = multiprocessing.get_context("spawn")
         per_worker_results: list[dict[str, Any]] = []
@@ -718,7 +743,7 @@ def build_preset_index(
             for w_idx in range(num_workers):
                 slice_paths = presets[w_idx::num_workers]
                 payload = {
-                    "embedder": "clap",
+                    "embedder": embedder,
                     "worker_id": w_idx,
                     "preset_paths": [str(p) for p in slice_paths],
                     "audio_contract": contract_dict,
@@ -753,23 +778,45 @@ def build_preset_index(
         if pcm_chunks:
             all_pcm = np.concatenate(pcm_chunks, axis=0)
             t_enc = time.perf_counter()
+            model_desc = ast_model_id if embedder == "ast" else clap_model_id
             print(
-                f"Encoding {all_pcm.shape[0]} clips with CLAP ('{clap_model_id}') "
+                f"Encoding {all_pcm.shape[0]} clips with {enc_label} ('{model_desc}') "
                 f"on '{resolved_device}' (batch_size={batch_sz})..."
             )
-            assert active_clap is not None
             emb_batches: list[np.ndarray] = []
-            for start in range(0, all_pcm.shape[0], batch_sz):
-                batch_audio = all_pcm[start : start + batch_sz].astype(np.float32) / 32767.0
-                emb_batches.append(
-                    active_clap.encode(
-                        batch_audio, sample_rate=cfg.audio_contract.sample_rate
-                    )
+            try:
+                from tqdm import tqdm
+
+                batch_starts: Any = tqdm(
+                    range(0, all_pcm.shape[0], batch_sz),
+                    desc=f"{enc_label} encoding",
+                    unit="batch",
                 )
+            except ImportError:
+                batch_starts = range(0, all_pcm.shape[0], batch_sz)
+
+            for start in batch_starts:
+                batch_audio = all_pcm[start : start + batch_sz].astype(np.float32) / 32767.0
+                if embedder == "ast":
+                    assert active_ast is not None
+                    emb_batches.append(
+                        active_ast.encode(
+                            batch_audio,
+                            sample_rate=cfg.audio_contract.sample_rate,
+                            batch_size=batch_sz,
+                        )
+                    )
+                else:
+                    assert active_clap is not None
+                    emb_batches.append(
+                        active_clap.encode(
+                            batch_audio, sample_rate=cfg.audio_contract.sample_rate
+                        )
+                    )
             embeddings_arr = np.concatenate(emb_batches, axis=0).astype(np.float32)
             enc_elapsed = time.perf_counter() - t_enc
             print(
-                f"CLAP encoded {embeddings_arr.shape[0]} clips (dim={embeddings_arr.shape[1]}) "
+                f"{enc_label} encoded {embeddings_arr.shape[0]} clips (dim={embeddings_arr.shape[1]}) "
                 f"in {enc_elapsed:.1f}s ({embeddings_arr.shape[0] / max(enc_elapsed, 1e-6):.1f}/s)"
             )
         else:
@@ -908,6 +955,11 @@ def build_preset_index(
                 return active_acoustic.encode(
                     audios, sample_rate=cfg.audio_contract.sample_rate
                 )
+            if embedder == "ast":
+                assert active_ast is not None
+                return active_ast.encode(
+                    audios, sample_rate=cfg.audio_contract.sample_rate, batch_size=batch_sz
+                )
             if embedder == "clap":
                 assert active_clap is not None
                 return active_clap.encode(
@@ -1002,10 +1054,14 @@ def build_preset_index(
     }
     if resolved_manifest is not None:
         metadata["preset_manifest"] = str(resolved_manifest)
+    if real_only:
+        metadata["real_only"] = True
     if extra_dirs:
         metadata["extra_presets_dirs"] = [str(d) for d in extra_dirs]
     if embedder == "clap":
         metadata["clap_model_id"] = clap_model_id
+    elif embedder == "ast":
+        metadata["ast_model_id"] = ast_model_id
     elif embedder == "acoustic":
         from src.model.acoustic_encoder import ACOUSTIC_EMBEDDER_VERSION
 
@@ -1033,9 +1089,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--embedder",
-        choices=["acoustic", "clap", "synth"],
-        default="acoustic",
-        help="Audio embedding backend: 'acoustic' (default, direct spectral+envelope), 'clap' (LAION-CLAP), or 'synth' (InverseSynthModel).",
+        choices=["ast", "acoustic", "clap", "synth"],
+        default="ast",
+        help="Audio embedding backend: 'ast' (default, Audio Spectrogram Transformer), 'acoustic' (spectral+envelope), 'clap' (LAION-CLAP), or 'synth' (InverseSynthModel).",
+    )
+    parser.add_argument(
+        "--ast-model",
+        type=str,
+        default=DEFAULT_AST_MODEL_ID,
+        help=f"HuggingFace AST model ID when --embedder ast is used (default: {DEFAULT_AST_MODEL_ID}).",
     )
     parser.add_argument(
         "--clap-model",
@@ -1124,19 +1186,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--encode-batch-size",
         type=int,
-        default=16,
-        help="Batch size for audio encoder inference (default: 16).",
+        default=8,
+        help="Batch size for audio encoder inference (default: 8).",
     )
     parser.add_argument(
         "--midi-notes",
         type=str,
-        default="28,32,36",
-        help="Comma-separated MIDI notes to render per preset for pitch-matched retrieval (default: '28,32,36' = E1, G#1, C2).",
+        default=None,
+        help="Comma-separated MIDI notes to render per preset (defaults to '36' for ast/clap/synth, '28,32,36' for acoustic).",
+    )
+    parser.add_argument(
+        "--real-only",
+        action="store_true",
+        help="Index only real human-designed bass presets (excludes HYB_* hybrids and non-bass synth distractors).",
     )
     args = parser.parse_args(argv)
 
     if args.embedder == "synth" and args.checkpoint is None:
         parser.error("--checkpoint is required when --embedder synth is selected.")
+
+    resolved_cli_midi = (
+        args.midi_notes
+        if args.midi_notes is not None
+        else ("28,32,36" if args.embedder == "acoustic" else "36")
+    )
 
     index = build_preset_index(
         checkpoint_path=args.checkpoint,
@@ -1154,9 +1227,11 @@ def main(argv: list[str] | None = None) -> int:
         encode_batch_size=args.encode_batch_size,
         embedder=args.embedder,
         clap_model_id=args.clap_model,
+        ast_model_id=args.ast_model,
         extra_presets_dirs=args.extra_presets_dir,
         preset_manifest=args.preset_manifest,
-        midi_notes=args.midi_notes,
+        midi_notes=resolved_cli_midi,
+        real_only=args.real_only,
     )
     print(
         f"Saved PresetIndex with {len(index)} rows "

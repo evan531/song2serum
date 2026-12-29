@@ -146,16 +146,19 @@ python -m src.model.train \
 
 ## Step 4: Build or Rebuild the Local Preset Index (Recommended)
 
-If you ran Step 1b with `--save-acoustic-index data\preset_index_acoustic.npz`, your acoustic index is already built. To rebuild it anytime from `catalog.json` (or directly from `PRESETS_DIR`):
+Build a pretrained **AST (`MIT/ast-finetuned-audioset-10-10-0.4593`)** perceptual preset index over your real bass `.SerumPreset` library (`--real-only` excludes noisy random hybrids and non-bass leads/hoovers; AST is 100% cross-pitch invariant so a single C2 render covers all bass notes):
 
 ```powershell
 python -m src.synth.preset_index `
   --preset-manifest data\expanded_presets\catalog.json `
-  --embedder acoustic `
-  --midi-notes 28,32,36 `
+  --embedder ast `
+  --real-only `
   --workers 6 `
-  --output data\preset_index_acoustic.npz
+  --encode-batch-size 8 `
+  --output data\preset_index_ast.npz
 ```
+
+*(For ultra-fast zero-download indexing, pass `--embedder acoustic --midi-notes 28,32,36 --output data\preset_index_acoustic.npz`.)*
 
 ---
 
@@ -231,7 +234,8 @@ For `--output outputs\predicted_bass.SerumPreset`, the pipeline writes:
 - `--blend FLOAT`: Blend between retrieved preset knobs (`0.0`) and neural prediction (`1.0`, default `0.5`).
 - `--top-k INT`: Number of top retrieved presets to audition/compete in refinement (default `12` when `--refine-steps > 0`, else `3`).
 - `--real-preset-fraction FLOAT`: Minimum fraction of retrieved slots reserved for real human-designed presets vs `HYB_*` hybrids (default `0.5`; `1.0` = real presets only).
-- `--refine-steps INT`: Closed-loop Serum-in-the-Loop spectral refinement iterations (e.g., `60`–`100`; `0` disables).
+- `--refine-steps INT`: Closed-loop Serum-in-the-Loop spectral/perceptual refinement iterations (e.g., `50`–`80`; `0` disables).
+- `--perceptual-metric {auto,ast,spectral}`: Refinement objective (`auto` uses AST + spectral hybrid whenever `--preset-index` is AST, else `spectral`).
 - `--no-preview`: Skip writing WAV preview files.
 - `--no-vst`: Predict parameters and write `.params.json` without loading `Serum2.vst3`.
 - `--pitch-backend {auto,basic-pitch,crepe,pyin,autocorr}`: Choose Stage 2 pitch detector.

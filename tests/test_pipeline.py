@@ -1595,6 +1595,222 @@ def test_benchmark_retrieval_pipeline_and_demucs_sim(tmp_path: Path) -> None:
         assert card.mutated_top1 == pytest.approx(100.0)
 
 
+def test_ast_embedder_index_real_only_and_pipeline(tmp_path: Path) -> None:
+    """Verify ASTAudioEmbedder, real-only AST indexing, and pure-AST pipeline integration."""
+    from types import SimpleNamespace
+    from src.model.ast_encoder import ASTAudioEmbedder
+    from src.synth.preset_index import PresetIndex, build_preset_index
+
+    class FakeASTFeatureExtractor:
+        sampling_rate = 16000
+
+        def __call__(self, audios, sampling_rate, return_tensors):
+            assert sampling_rate == 16000
+            max_len = max(len(a) for a in audios)
+            mat = np.zeros((len(audios), max_len), dtype=np.float32)
+            for i, a in enumerate(audios):
+                mat[i, : len(a)] = a
+            return {"input_values": torch.from_numpy(mat)}
+
+    class FakeASTModel:
+        def eval(self):
+            return self
+
+        def to(self, _dev):
+            return self
+
+        def __call__(self, input_values, output_hidden_states=True):
+            # Map spectral centroid proxy (zero-crossing rate) cleanly into 2D semantic space
+            b = input_values.shape[0]
+            diffs = (input_values[:, 1:] * input_values[:, :-1] < 0).float().mean(dim=1)
+            h1 = torch.zeros((b, 4, 8), dtype=torch.float32)
+            h2 = torch.zeros((b, 4, 8), dtype=torch.float32)
+            h1[:, :, 0] = 1.0 - diffs.unsqueeze(1)
+            h1[:, :, 1] = diffs.unsqueeze(1) * 5.0
+            h2[:, :, 2] = diffs.unsqueeze(1) * 5.0
+            h2[:, :, 3] = 1.0
+            return SimpleNamespace(hidden_states=[h1, h2])
+
+    ast_emb = ASTAudioEmbedder(device="cpu", batch_size=2)
+    ast_emb._feature_extractor = FakeASTFeatureExtractor()
+    ast_emb._model = FakeASTModel()
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    sr = cfg.audio_contract.sample_rate
+    t = np.linspace(0.0, 2.0, cfg.audio_contract.num_samples, endpoint=False, dtype=np.float32)
+
+    p_real_low = tmp_path / "BS - Real Sub.SerumPreset"
+    p_real_growl = tmp_path / "BS - Real Growl.SerumPreset"
+    p_hyb = tmp_path / "HYB_W00_00001_VAR.SerumPreset"
+    for p in (p_real_low, p_real_growl, p_hyb):
+        p.write_bytes(b"mock")
+
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(
+        json.dumps(
+            {
+                "real_bass_presets": [str(p_real_low), str(p_real_growl)],
+                "all_presets": [str(p_real_low), str(p_real_growl), str(p_hyb)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class MockHost:
+        def __init__(self) -> None:
+            self.cur = ""
+
+        def load_preset(self, path: Path) -> bool:
+            self.cur = Path(path).name
+            return True
+
+        def render_note(self, contract: AudioContract, midi_note: int | None = None, normalize: bool = False) -> np.ndarray:
+            if "Growl" in self.cur:
+                return (0.5 * np.sin(2.0 * np.pi * 65.41 * t) + 0.5 * np.sin(2.0 * np.pi * 1200.0 * t)).astype(np.float32)
+            return np.sin(2.0 * np.pi * 55.0 * t).astype(np.float32)
+
+    idx_path = tmp_path / "ast_index.npz"
+    idx = build_preset_index(
+        output_path=idx_path,
+        config=cfg,
+        embedder="ast",
+        ast_embedder=ast_emb,
+        host=MockHost(),  # type: ignore[arg-type]
+        preset_manifest=catalog_path,
+        real_only=True,
+    )
+    # Only the 2 real_bass_presets should be indexed (HYB_* excluded by real_only=True)
+    assert len(idx) == 2
+    assert idx.metadata["embedder"] == "ast"
+    assert idx.metadata["real_only"] is True
+    assert idx.embeddings.shape == (2, 16)
+
+    # Pure AST retrieval through InverseSynthPipeline without checkpoint (blend=0.0)
+    import soundfile as sf
+
+    query_wav_path = tmp_path / "query.wav"
+    q_audio = (0.5 * np.sin(2.0 * np.pi * 55.0 * t) + 0.5 * np.sin(2.0 * np.pi * 1250.0 * t)).astype(np.float32)
+    sf.write(str(query_wav_path), q_audio, sr)
+
+    pipe = InverseSynthPipeline(
+        checkpoint_path=None,
+        config=cfg,
+        enable_synth_export=False,
+        preset_index_path=idx_path,
+        retrieval_blend=0.0,
+        retrieval_top_k=2,
+        ast_embedder=ast_emb,
+        device="cpu",
+    )
+    out = pipe.run(
+        audio_path=query_wav_path,
+        output_preset_path=tmp_path / "out.SerumPreset",
+        skip_separation=True,
+        render_preview=False,
+    )
+    assert out.retrieved_presets[0]["preset_path"] == str(p_real_growl)
+
+
+def test_ast_perceptual_refinement_and_discrete_moves(tmp_path: Path) -> None:
+    """Verify ASTPerceptualSpectralDistance batching & discrete filter_type moves in refine_preset_audio."""
+    from src.synth.refine import ASTPerceptualSpectralDistance, refine_preset_audio
+
+    cfg = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
+    sr = cfg.audio_contract.sample_rate
+    t = np.linspace(0.0, 2.0, cfg.audio_contract.num_samples, endpoint=False, dtype=np.float32)
+    gate = np.where(t < 0.65, 1.0, np.exp(-(t - 0.65) * 30.0)).astype(np.float32)
+
+    # Target audio uses discrete filter_type > 0.5 (formant resonance at 1100 Hz)
+    target_audio = (
+        (0.7 * np.sin(2.0 * np.pi * 55.0 * t) + 0.4 * np.sin(2.0 * np.pi * 1100.0 * t)) * gate
+    ).astype(np.float32)
+
+    class MockASTEmbedder:
+        def __init__(self) -> None:
+            self.batch_calls = 0
+
+        def encode(self, audios, sample_rate: int = 44100, batch_size: int = 8) -> np.ndarray:
+            if len(audios) > 1:
+                self.batch_calls += 1
+            rows = []
+            for a in audios:
+                spec = np.abs(np.fft.rfft(np.asarray(a, dtype=np.float32)[: int(0.65 * sr)])) ** 2
+                freqs = np.fft.rfftfreq(int(0.65 * sr), 1.0 / sr)
+                e_sub = float(spec[(freqs >= 30) & (freqs < 150)].sum())
+                e_low = float(spec[(freqs >= 250) & (freqs < 700)].sum())
+                e_mid = float(spec[(freqs >= 700) & (freqs < 1600)].sum())
+                e_hi = float(spec[(freqs >= 1600) & (freqs < 5000)].sum())
+                v = np.array([np.log1p(e_sub), np.log1p(e_low), np.log1p(e_mid), np.log1p(e_hi)], dtype=np.float32)
+                rows.append(v / max(float(np.linalg.norm(v)), 1e-8))
+            return np.stack(rows, axis=0)
+
+    mock_ast = MockASTEmbedder()
+    scorer = ASTPerceptualSpectralDistance(target_audio, mock_ast, sample_rate=sr)
+    assert scorer.score(target_audio) < 1e-4
+    wrong_audio = (
+        (0.7 * np.sin(2.0 * np.pi * 55.0 * t) + 0.4 * np.sin(2.0 * np.pi * 3200.0 * t)) * gate
+    ).astype(np.float32)
+    b_scores = scorer.score_batch([target_audio, wrong_audio])
+    assert b_scores[0] < b_scores[1]
+    assert mock_ast.batch_calls >= 1
+
+    # Mock synth where ONLY switching discrete `filter_type` >= 0.5 unlocks the 1100 Hz formant!
+    class DiscreteFilterMockHost:
+        def __init__(self) -> None:
+            self.params = {p.name: 0.5 for p in cfg.parameters}
+            self.params["filter_enable"] = 1.0
+            self.params["filter_type"] = 0.0  # starts on wrong filter type!
+            self.params["osc_b_enable"] = 0.0
+            self.params["sub_enable"] = 1.0
+
+        def load_preset(self, path: Path) -> bool:
+            return True
+
+        def get_schema_params(self, config: SynthConfig) -> dict[str, float]:
+            return dict(self.params)
+
+        def set_schema_params(self, config: SynthConfig, vals: dict[str, float]) -> None:
+            self.params.update(vals)
+
+        def render_note(
+            self,
+            contract: AudioContract,
+            midi_note: int | None = None,
+            note_duration_sec: float | None = None,
+            normalize: bool = False,
+        ) -> np.ndarray:
+            ftype = float(self.params.get("filter_type", 0.0))
+            freq = 1100.0 if ftype >= 0.5 else 3200.0
+            sig = (0.7 * np.sin(2.0 * np.pi * 55.0 * t) + 0.4 * np.sin(2.0 * np.pi * freq * t)) * gate
+            out = sig.astype(np.float32)
+            if normalize:
+                out = out / max(float(np.max(np.abs(out))), 1e-7) * 0.99
+            return out
+
+    p1 = tmp_path / "p1.SerumPreset"
+    p2 = tmp_path / "p2.SerumPreset"
+    p1.write_bytes(b"mock")
+    p2.write_bytes(b"mock")
+
+    host = DiscreteFilterMockHost()
+    res = refine_preset_audio(
+        host=host,  # type: ignore[arg-type]
+        config=cfg,
+        target_audio=target_audio,
+        candidate_presets=[p1, p2],
+        steps=40,
+        seed=5,
+        show_progress=False,
+        ast_embedder=mock_ast,
+        enable_discrete_moves=True,
+    )
+    assert res.metric_name == "ast+spectral"
+    assert res.best_params["filter_type"] >= 0.5
+    assert res.final_loss < res.initial_loss
+    assert res.improvement_pct > 40.0
+
+
+
 
 
 

@@ -39,6 +39,7 @@ from src.config import (
 from src.extractors.base import StemExtractor
 from src.extractors.demucs_bass import DemucsBassExtractor, load_audio_file
 from src.model.acoustic_encoder import AcousticAudioEmbedder
+from src.model.ast_encoder import ASTAudioEmbedder, DEFAULT_AST_MODEL_ID
 from src.model.clap_encoder import ClapAudioEmbedder, DEFAULT_CLAP_MODEL_ID
 from src.synth.host import SerumHost, SynthBackend
 from src.synth.preset_index import PresetIndex, PresetMatch
@@ -236,7 +237,9 @@ class InverseSynthPipeline:
         retrieval_top_k: int = 3,
         retrieval_real_fraction: float = 0.5,
         clap_embedder: ClapAudioEmbedder | None = None,
+        ast_embedder: ASTAudioEmbedder | None = None,
         refine_steps: int = 0,
+        perceptual_metric: str = "auto",
     ) -> None:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
@@ -244,6 +247,12 @@ class InverseSynthPipeline:
         self.synth_backend: SynthBackend = synth_backend
         self.enable_synth_export = enable_synth_export
         self.refine_steps = max(0, int(refine_steps))
+        if perceptual_metric not in ("auto", "ast", "spectral"):
+            raise ValueError(
+                f"Unsupported perceptual_metric '{perceptual_metric}'. "
+                "Expected 'auto', 'ast', or 'spectral'."
+            )
+        self.perceptual_metric = perceptual_metric
         self.preset_index_path = (
             Path(preset_index_path) if preset_index_path is not None else None
         )
@@ -261,11 +270,12 @@ class InverseSynthPipeline:
             else None
         )
         self._clap_embedder: ClapAudioEmbedder | None = clap_embedder
+        self._ast_embedder: ASTAudioEmbedder | None = ast_embedder
         self._acoustic_embedder: AcousticAudioEmbedder | None = None
 
         pure_external_retrieval = (
             self.preset_index is not None
-            and self._preset_index_embedder in ("clap", "acoustic")
+            and self._preset_index_embedder in ("clap", "acoustic", "ast")
             and self.retrieval_blend == 0.0
         )
 
@@ -297,7 +307,11 @@ class InverseSynthPipeline:
             else:
                 self.config = SynthConfig.from_json(DEFAULT_CONFIG_PATH)
         else:
-            if self.preset_index is not None and self._preset_index_embedder in ("clap", "acoustic"):
+            if self.preset_index is not None and self._preset_index_embedder in (
+                "clap",
+                "acoustic",
+                "ast",
+            ):
                 raise ValueError(
                     "Either `checkpoint_path` or a pre-built `model` must be provided when "
                     "`retrieval_blend > 0.0` (pass `retrieval_blend=0.0` for pure preset "
@@ -335,6 +349,19 @@ class InverseSynthPipeline:
                 device=self.device,
             )
         return self._clap_embedder
+
+    def _get_ast_embedder(self) -> ASTAudioEmbedder:
+        if self._ast_embedder is None:
+            model_id = (
+                str(self.preset_index.metadata.get("ast_model_id", DEFAULT_AST_MODEL_ID))
+                if self.preset_index is not None
+                else DEFAULT_AST_MODEL_ID
+            )
+            self._ast_embedder = ASTAudioEmbedder(
+                model_id=model_id,
+                device=self.device,
+            )
+        return self._ast_embedder
 
     def _load_checkpoint(
         self,
@@ -487,6 +514,11 @@ class InverseSynthPipeline:
             embedding = clap_embedder.encode(
                 [one_shot.audio], sample_rate=one_shot.sample_rate
             )[0]
+        elif self.preset_index is not None and index_embedder == "ast":
+            ast_embedder = self._get_ast_embedder()
+            embedding = ast_embedder.encode(
+                [one_shot.audio], sample_rate=one_shot.sample_rate
+            )[0]
         elif self.preset_index is not None and index_embedder == "acoustic":
             acoustic_embedder = self._get_acoustic_embedder()
             embedding = acoustic_embedder.encode(
@@ -500,7 +532,11 @@ class InverseSynthPipeline:
                 .to(self.device)
             )
             with torch.no_grad():
-                if self.preset_index is not None and index_embedder not in ("clap", "acoustic"):
+                if self.preset_index is not None and index_embedder not in (
+                    "clap",
+                    "acoustic",
+                    "ast",
+                ):
                     out = self.model(audio_tensor)
                     if isinstance(out, dict) and "embedding" in out:
                         embedding = out["embedding"][0]
@@ -584,6 +620,10 @@ class InverseSynthPipeline:
                 export_metadata["clap_model_id"] = str(
                     self.preset_index.metadata.get("clap_model_id", DEFAULT_CLAP_MODEL_ID)
                 )
+            elif index_embedder == "ast":
+                export_metadata["ast_model_id"] = str(
+                    self.preset_index.metadata.get("ast_model_id", DEFAULT_AST_MODEL_ID)
+                )
 
         if self.enable_synth_export:
             host = self._get_synth_host()
@@ -608,6 +648,10 @@ class InverseSynthPipeline:
                 candidate_presets = [
                     m.preset_path for m in matches if m.preset_path.exists()
                 ] or None
+                use_ast_refinement = self.perceptual_metric == "ast" or (
+                    self.perceptual_metric == "auto" and index_embedder == "ast"
+                )
+                ref_ast = self._get_ast_embedder() if use_ast_refinement else None
                 ref_res = refine_preset_audio(
                     host=host,
                     config=self.config,
@@ -618,6 +662,7 @@ class InverseSynthPipeline:
                     blend=self.retrieval_blend,
                     steps=self.refine_steps,
                     render_midi_note=render_midi_note,
+                    ast_embedder=ref_ast,
                 )
                 if ref_res.render_note_duration_sec is not None:
                     render_note_dur = float(ref_res.render_note_duration_sec)
@@ -632,6 +677,7 @@ class InverseSynthPipeline:
                     applied_base_preset = str(best_preset)
                     export_metadata["applied_base_preset"] = applied_base_preset
                 refinement_metadata = {
+                    "metric": ref_res.metric_name,
                     "initial_loss": round(float(ref_res.initial_loss), 6),
                     "final_loss": round(float(ref_res.final_loss), 6),
                     "improvement_pct": round(float(ref_res.improvement_pct), 2),
@@ -932,13 +978,19 @@ def main(argv: list[str] | None = None) -> int:
         "--refine-steps",
         type=int,
         default=0,
-        help="Closed-loop Serum-in-the-Loop spectral refinement steps (e.g. 60-100; default: 0/disabled).",
+        help="Closed-loop Serum-in-the-Loop spectral/perceptual refinement steps (e.g. 50-80; default: 0/disabled).",
+    )
+    parser.add_argument(
+        "--perceptual-metric",
+        choices=["auto", "ast", "spectral"],
+        default="auto",
+        help="Refinement objective: 'auto' (uses AST+spectral when --preset-index is AST, else spectral), 'ast', or 'spectral'.",
     )
     args = parser.parse_args(argv)
 
     if args.checkpoint is None and args.preset_index is None:
         parser.error(
-            "--checkpoint is required unless using an acoustic/CLAP --preset-index with --blend 0.0."
+            "--checkpoint is required unless using an AST/acoustic/CLAP --preset-index with --blend 0.0."
         )
 
     shift_mode: PitchShiftMode = "none" if args.no_pitch_shift else args.pitch_shift_mode
@@ -961,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
         retrieval_top_k=resolved_top_k,
         retrieval_real_fraction=args.real_preset_fraction,
         refine_steps=args.refine_steps,
+        perceptual_metric=args.perceptual_metric,
     )
     result = pipeline.run(
         audio_path=args.input,
@@ -989,8 +1042,9 @@ def main(argv: list[str] | None = None) -> int:
         rm = result.refinement_metadata
         selected = rm.get("selected_preset")
         selected_str = f", preset={Path(selected).name}" if selected else ""
+        metric_str = f" [{rm['metric']}]" if rm.get("metric") else ""
         print(
-            f"  Refinement  : loss {rm['initial_loss']:.4f} -> {rm['final_loss']:.4f} "
+            f"  Refinement  : loss {rm['initial_loss']:.4f} -> {rm['final_loss']:.4f}{metric_str} "
             f"({rm['improvement_pct']:.1f}% improved, "
             f"{rm['accepted_steps']}/{rm['steps_run']} accepted{selected_str})"
         )
